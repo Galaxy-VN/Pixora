@@ -74,4 +74,4 @@ The version comes from `Cargo.toml`. To regenerate the app icon after changing t
 
 ## License
 
-To be added.
+MIT — see [LICENSE](LICENSE).
