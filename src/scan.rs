@@ -27,6 +27,11 @@ pub fn is_editable(path: &Path) -> bool {
     })
 }
 
+pub fn is_gif(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.as_encoded_bytes().eq_ignore_ascii_case(b"gif"))
+}
+
 pub fn scan_folder(dir: &Path) -> io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
     let mut subdirs = Vec::new();
     let mut images = Vec::new();

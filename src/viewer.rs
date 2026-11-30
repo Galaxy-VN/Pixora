@@ -1,14 +1,19 @@
+use std::path::Path;
+
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{Disableable, Selectable};
 use gpui_kit::{
-    Bounds, Context, Div, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels,
-    Size, Styled, StyledImage, Window, div, image_cache, img, point, px, relative, rgb, rgba, size,
+    AppContext, Bounds, Context, Div, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    Pixels, Size, Styled, StyledImage, Window, div, image_cache, img, point, px, relative, rgb,
+    rgba, size,
 };
 
 use super::app::{BAR_TINT, DarkButtonExt, PixoraApp, SURFACE_TINT, Screen};
 use super::marks::Flag;
 use super::scan::is_editable;
+use super::scan::is_gif;
+use super::thumbs::decode_gif;
 use crate::{
     Back, Edit, Next, Pick, Prev, Rate0, Rate1, Rate2, Rate3, Rate4, Rate5, Reject,
     ToggleFullscreen, ToggleInfo, Unflag, ZoomFit, ZoomIn, ZoomOut,
@@ -150,6 +155,23 @@ impl PixoraApp {
         let mut area = div().flex_1().relative().overflow_hidden();
 
         if let Some(path) = path {
+            let picture = if is_gif(&path) {
+                self.ensure_animation(&path, cx);
+                match &self.animation {
+                    Some(Ok(animation)) => img(animation.clone())
+                        .size_full()
+                        .id(("viewer-animation", self.current))
+                        .into_any_element(),
+                    Some(Err(_)) => "Cannot display this file".into_any_element(),
+                    None => div().into_any_element(), // decoding; usually well under a second
+                }
+            } else {
+                self.release_animation();
+                img(path)
+                    .size_full()
+                    .with_fallback(|| "Cannot display this file".into_any_element())
+                    .into_any_element()
+            };
             area = area.child(
                 image_cache(self.viewer_cache.clone()).size_full().child(
                     div()
@@ -158,11 +180,7 @@ impl PixoraApp {
                         .top(fit.origin.y)
                         .w(fit.size.width)
                         .h(fit.size.height)
-                        .child(
-                            img(path)
-                                .size_full()
-                                .with_fallback(|| "Cannot display this file".into_any_element()),
-                        ),
+                        .child(picture),
                 ),
             );
         } else {
@@ -425,6 +443,7 @@ impl PixoraApp {
         } else {
             self.screen = Screen::Gallery;
             self.reset_view();
+            self.release_animation();
             if let Some(folder) = &self.folder {
                 self.title = format!(
                     "Pixora — {}",
@@ -467,6 +486,39 @@ impl PixoraApp {
         cx: &mut Context<Self>,
     ) {
         self.toggle_info(cx);
+    }
+
+    /// Frees the decoded GIF and cancels any decode in flight.
+    pub(super) fn release_animation(&mut self) {
+        self.animation_task = None;
+        self.animation_path = None;
+        if let Some(Ok(old)) = self.animation.take() {
+            self.queue_drop_image(old);
+        }
+    }
+
+    /// Starts decoding `path` once; replacing the task cancels a stale decode.
+    fn ensure_animation(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if self.animation_path.as_deref() == Some(path) {
+            return;
+        }
+        self.release_animation();
+        self.animation_path = Some(path.to_path_buf());
+        let task_path = path.to_path_buf();
+        self.animation_task = Some(cx.spawn(async move |this, cx| {
+            let decode_path = task_path.clone();
+            let result = cx
+                .background_spawn(async move { decode_gif(&decode_path) })
+                .await
+                .map_err(|error| error.to_string());
+            this.update(cx, |this, cx| {
+                if this.animation_path.as_deref() == Some(task_path.as_path()) {
+                    this.animation = Some(result);
+                    cx.notify();
+                }
+            })
+            .ok();
+        }));
     }
 
     fn zoom_by(&mut self, factor: f32, cx: &mut Context<Self>) {

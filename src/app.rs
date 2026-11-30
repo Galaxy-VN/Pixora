@@ -6,8 +6,8 @@ use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_kit::component::{WindowExt, notification::Notification};
 use gpui_kit::{
     App, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    ParentElement, Pixels, Point, Render, RenderImage, RetainAllImageCache, Styled, Window, div,
-    point, px, rgb,
+    ParentElement, Pixels, Point, Render, RenderImage, RetainAllImageCache, Styled, Task, Window,
+    div, point, px, rgb,
 };
 
 use crate::editor::EditSession;
@@ -79,6 +79,9 @@ pub struct PixoraApp {
     pub(super) viewer_cache: Entity<RetainAllImageCache>,
     pub(super) viewer_dimensions: Option<(u32, u32)>,
     viewer_cache_dirty: bool,
+    pub(super) animation_path: Option<PathBuf>,
+    pub(super) animation: Option<Result<Arc<RenderImage>, String>>,
+    pub(super) animation_task: Option<Task<()>>,
     pub(super) focus: FocusHandle,
     pub(super) fullscreen: bool,
     pub(super) show_info: bool,
@@ -113,6 +116,9 @@ impl PixoraApp {
             drag_from: None,
             viewer_cache: RetainAllImageCache::new(cx),
             viewer_cache_dirty: false,
+            animation_path: None,
+            animation: None,
+            animation_task: None,
             viewer_dimensions: None,
             editor_generation: 0,
             focus: cx.focus_handle(),
@@ -161,6 +167,7 @@ impl PixoraApp {
 
         self.clear_thumbs();
         self.viewer_cache_dirty = true;
+        self.release_animation();
         self.folder = Some(dir.clone());
         self.subdirs = subdirs;
         self.images = images;
