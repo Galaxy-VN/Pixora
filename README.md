@@ -1,0 +1,77 @@
+<p align="center">
+  <img src="assets/logo.png" width="128" alt="Pixora logo">
+</p>
+
+<h1 align="center">Pixora</h1>
+
+<p align="center">A fast, lightweight photo viewer for Windows, built in Rust with GPUI, made to replace Windows Photos.</p>
+
+## Features
+
+- **Gallery**: browse a folder as a thumbnail grid, open subfolders, and filter by All, Picked, Rejected, or Unflagged.
+- **Viewer**: shows photos at native size without upscaling blur. Mouse-wheel zoom, drag to pan (the photo never slides past its own edges), fullscreen, and EXIF orientation support.
+- **Info panel**: file size, dimensions, camera, lens, exposure, ISO, GPS, and a brightness histogram.
+- **Culling**: pick (`P`), reject (`X`), and rate 1–5 stars, then move every rejected photo into a `_rejected` subfolder in one click.
+- **Basic editing**: rotate, flip, and crop. Edits are always saved as a new `name_edited.ext` copy, so the original is never touched.
+- **Windows integration**: shows up in *Open with* and *Default apps*, and uses a translucent Acrylic window.
+
+**Supported formats:** JPEG, PNG, GIF (animated), WebP, BMP, TIFF, ICO, TGA, QOI. Editing is available for JPEG, PNG, WebP, BMP, and TIFF. HEIC and camera RAW files are not supported.
+
+## Install
+
+1. Download `Pixora-x.y.z-setup.exe` from [Releases](https://github.com/Galaxy-VN/Pixora/releases).
+2. Run it and choose:
+   - **Install for me only**: no administrator rights needed; installs to `%LOCALAPPDATA%\Programs\Pixora`.
+   - **Install for all users**: Windows asks for administrator permission (UAC); installs to `C:\Program Files\Pixora` for every account.
+3. To make Pixora the default viewer, open **Settings → Apps → Default apps → Pixora** and choose it for the file types you want. Windows does not allow apps to set themselves as the default.
+
+Silent install: `Pixora-x.y.z-setup.exe /VERYSILENT /CURRENTUSER` (just you) or `/VERYSILENT /ALLUSERS` (all users, run from an elevated prompt).
+
+> The installer is not code-signed yet, so Windows SmartScreen may warn on first run. Choose **More info → Run anyway**.
+
+### Uninstall
+
+Open **Settings → Apps → Installed apps → Pixora → Uninstall**. This removes the program, its shortcuts, and its *Open with* registration.
+
+Ratings and flags are kept in `%LOCALAPPDATA%\Pixora\marks.json`. Delete that folder as well if you want to remove them.
+
+### Portable use
+
+`pixora.exe` from a release also runs without installing. To add it to *Open with*, run `pixora.exe --register`, and run `pixora.exe --unregister` to remove it. Add `--system` (from an administrator prompt) to register it for all users.
+
+## Keyboard shortcuts (viewer)
+
+| Key | Action |
+|---|---|
+| `←` / `→` | Previous / next photo |
+| `Esc` | Back to gallery (exits fullscreen first) |
+| `F11` | Fullscreen |
+| `+` or `=` / `-` | Zoom in / out |
+| `0` | Fit to window |
+| `I` | Toggle info panel |
+| `E` | Edit |
+| `P` / `X` / `U` | Pick / reject / clear flag (pick and reject move to the next photo) |
+| `1`–`5`, `` ` `` | Set star rating; `` ` `` clears it |
+
+You can also use the mouse wheel to zoom, drag to pan, and double-click to toggle 2× zoom.
+
+## Build from source
+
+Requirements: Windows 10/11 x64 and the latest stable [Rust](https://rustup.rs) toolchain (MSVC).
+
+```powershell
+cargo build --release          # target\release\pixora.exe
+cargo test
+```
+
+Build the installer (requires [Inno Setup 6.3+](https://jrsoftware.org/isinfo.php), for example `winget install JRSoftware.InnoSetup`):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File installer\build.ps1   # dist\Pixora-<version>-setup.exe
+```
+
+The version comes from `Cargo.toml`. To regenerate the app icon after changing the design, run `python assets\make_logo.py` (requires Pillow and NumPy).
+
+## License
+
+To be added.

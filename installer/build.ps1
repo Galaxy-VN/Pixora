@@ -1,0 +1,18 @@
+# Builds target\release\pixora.exe, then dist\Pixora-<version>-setup.exe (version from Cargo.toml).
+$ErrorActionPreference = 'Stop'
+$root = Split-Path $PSScriptRoot -Parent
+$version = (Select-String -Path "$root\Cargo.toml" -Pattern '^version = "(.+)"' |
+    Select-Object -First 1).Matches.Groups[1].Value
+
+cargo build --release --manifest-path "$root\Cargo.toml"
+if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+$iscc = @(
+    (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source,
+    "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
+    "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+if (-not $iscc) { throw 'Inno Setup 6 not found. Install it: winget install JRSoftware.InnoSetup' }
+
+& $iscc "/DAppVersion=$version" "$PSScriptRoot\pixora.iss"
+exit $LASTEXITCODE

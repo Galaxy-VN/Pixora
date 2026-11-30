@@ -1,0 +1,646 @@
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::{Disableable, Selectable};
+use gpui_kit::{
+    Bounds, Context, Div, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels,
+    Size, Styled, StyledImage, Window, div, image_cache, img, point, px, relative, rgb, rgba, size,
+};
+
+use super::app::{BAR_TINT, DarkButtonExt, PixoraApp, SURFACE_TINT, Screen};
+use super::marks::Flag;
+use super::scan::is_editable;
+use crate::{
+    Back, Edit, Next, Pick, Prev, Rate0, Rate1, Rate2, Rate3, Rate4, Rate5, Reject,
+    ToggleFullscreen, ToggleInfo, Unflag, ZoomFit, ZoomIn, ZoomOut,
+};
+
+impl PixoraApp {
+    pub(crate) fn render_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let path = self.current_path();
+        let name = path
+            .as_ref()
+            .and_then(|path| path.file_name())
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let editable = path.as_ref().is_some_and(|path| is_editable(path));
+        let mark = path
+            .as_ref()
+            .map(|path| self.marks.get(path))
+            .unwrap_or_default();
+        let position = if self.visible.contains(&self.current) {
+            let index = self
+                .visible
+                .iter()
+                .filter(|index| **index <= self.current)
+                .count();
+            format!("{index} / {}", self.visible.len())
+        } else {
+            "–".into()
+        };
+
+        let mut root = div().size_full().flex().flex_col().bg(rgba(SURFACE_TINT));
+
+        if !self.fullscreen {
+            let mut toolbar = div()
+                .h(px(44.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .px(px(10.0))
+                .bg(rgba(BAR_TINT))
+                .border_b(px(1.0))
+                .border_color(rgb(0x27272a));
+            toolbar = toolbar.child(
+                Button::new("viewer-back")
+                    .icon(IconName::ArrowLeft)
+                    .label("Back")
+                    .ghost()
+                    .on_dark(cx)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.on_back(&Back, window, cx);
+                    })),
+            );
+            toolbar = toolbar.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .px(px(8.0))
+                    .text_color(rgb(0xe4e4e7))
+                    .text_size(px(13.0))
+                    .truncate()
+                    .child(name),
+            );
+            toolbar = toolbar.child(
+                div()
+                    .px(px(8.0))
+                    .text_color(rgb(0xa1a1aa))
+                    .text_size(px(12.0))
+                    .child(position),
+            );
+            toolbar = toolbar.child(
+                Button::new("zoom-out")
+                    .icon(IconName::ZoomOut)
+                    .tooltip("Zoom out (-)")
+                    .ghost()
+                    .on_dark(cx)
+                    .on_click(cx.listener(|this, _, _, cx| this.zoom_by(1.0 / 1.25, cx))),
+            );
+            toolbar = toolbar.child(
+                Button::new("zoom-in")
+                    .icon(IconName::ZoomIn)
+                    .tooltip("Zoom in (+)")
+                    .ghost()
+                    .on_dark(cx)
+                    .on_click(cx.listener(|this, _, _, cx| this.zoom_by(1.25, cx))),
+            );
+            toolbar = toolbar.child(
+                Button::new("zoom-fit")
+                    .icon(IconName::Maximize)
+                    .tooltip("Fit (0)")
+                    .ghost()
+                    .on_dark(cx)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.reset_view();
+                        cx.notify();
+                    })),
+            );
+            toolbar = toolbar.child(
+                Button::new("toggle-info")
+                    .icon(IconName::Info)
+                    .tooltip("Info (i)")
+                    .ghost()
+                    .on_dark(cx)
+                    .selected(self.show_info)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_info(cx);
+                    })),
+            );
+            toolbar = toolbar.child(
+                Button::new("edit")
+                    .icon(IconName::Pencil)
+                    .label("Edit")
+                    .ghost()
+                    .on_dark(cx)
+                    .disabled(!editable)
+                    .on_click(cx.listener(|this, _, _, cx| this.enter_editor(cx))),
+            );
+            toolbar = toolbar.child(
+                Button::new("fullscreen")
+                    .icon(IconName::Maximize)
+                    .tooltip("Fullscreen (F11)")
+                    .ghost()
+                    .on_dark(cx)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.on_toggle_fullscreen(&ToggleFullscreen, window, cx);
+                    })),
+            );
+            root = root.child(toolbar);
+        }
+
+        let viewport = window.viewport_size();
+        let info_width = if self.show_info { 300.0 } else { 0.0 };
+        let chrome_height = if self.fullscreen { 0.0 } else { 88.0 };
+        let area_size = size(
+            px((f32::from(viewport.width) - info_width).max(1.0)),
+            px((f32::from(viewport.height) - chrome_height).max(1.0)),
+        );
+        let fit = image_bounds(self.viewer_dimensions, area_size, self.zoom, &mut self.pan);
+        let mut area = div().flex_1().relative().overflow_hidden();
+
+        if let Some(path) = path {
+            area = area.child(
+                image_cache(self.viewer_cache.clone()).size_full().child(
+                    div()
+                        .absolute()
+                        .left(fit.origin.x)
+                        .top(fit.origin.y)
+                        .w(fit.size.width)
+                        .h(fit.size.height)
+                        .child(
+                            img(path)
+                                .size_full()
+                                .with_fallback(|| "Cannot display this file".into_any_element()),
+                        ),
+                ),
+            );
+        } else {
+            area = area.child(
+                div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(rgb(0xa1a1aa))
+                    .child("No photo selected"),
+            );
+        }
+
+        area = area.child(
+            div()
+                .absolute()
+                .left(px(0.0))
+                .top(px(0.0))
+                .size_full()
+                .occlude()
+                .on_scroll(cx.listener(|this, event: &gpui_kit::ScrollEvent, _, cx| {
+                    let delta = f32::from(event.delta.pixel_delta(px(16.0)).y);
+                    if delta > 0.0 {
+                        this.zoom_by(1.1, cx);
+                    } else if delta < 0.0 {
+                        this.zoom_by(1.0 / 1.1, cx);
+                    }
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, event: &gpui_kit::MouseDownEvent, _, cx| {
+                        if event.click_count >= 2 {
+                            this.zoom = if this.zoom > 1.0 { 1.0 } else { 2.0 };
+                            if this.zoom == 1.0 {
+                                this.pan = point(px(0.0), px(0.0));
+                            }
+                            this.drag_from = None;
+                            cx.notify();
+                        } else if this.zoom > 1.0 {
+                            this.drag_from = Some(event.position);
+                            cx.notify();
+                        }
+                    }),
+                )
+                .on_mouse_move(
+                    cx.listener(|this, event: &gpui_kit::MouseMoveEvent, _, cx| {
+                        if event.pressed_button == Some(MouseButton::Left)
+                            && let Some(from) = this.drag_from
+                        {
+                            this.pan.x += event.position.x - from.x;
+                            this.pan.y += event.position.y - from.y;
+                            this.drag_from = Some(event.position);
+                            cx.notify();
+                        }
+                    }),
+                )
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.drag_from = None;
+                        cx.notify();
+                    }),
+                ),
+        );
+        let mut content = div().flex_1().flex().min_h_0().child(area);
+        if self.show_info {
+            content = content.child(self.render_info_panel());
+        }
+        root = root.child(content);
+
+        if !self.fullscreen {
+            let mut strip = div()
+                .h(px(44.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .px(px(14.0))
+                .bg(rgba(BAR_TINT))
+                .border_t(px(1.0))
+                .border_color(rgb(0x27272a));
+            for rating in 1..=5 {
+                strip = strip.child(
+                    Button::new(format!("star-{rating}"))
+                        .icon(IconName::Star)
+                        .tooltip(format!("Rate {rating}"))
+                        .ghost()
+                        .on_dark(cx)
+                        .selected(rating <= mark.stars)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_stars(rating, cx);
+                        })),
+                );
+            }
+            strip = strip.child(
+                Button::new("pick")
+                    .icon(IconName::Check)
+                    .label("Pick")
+                    .ghost()
+                    .on_dark(cx)
+                    .selected(mark.flag == Flag::Pick)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_flag(Flag::Pick, window, cx);
+                    })),
+            );
+            strip = strip.child(
+                Button::new("reject")
+                    .icon(IconName::X)
+                    .label("Reject")
+                    .ghost()
+                    .on_dark(cx)
+                    .selected(mark.flag == Flag::Reject)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_flag(Flag::Reject, window, cx);
+                    })),
+            );
+            root = root.child(strip);
+        }
+
+        root
+    }
+
+    fn render_info_panel(&self) -> Div {
+        let mut panel = div()
+            .w(px(300.0))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .p(px(14.0))
+            .bg(rgba(BAR_TINT))
+            .border_l(px(1.0))
+            .border_color(rgb(0x27272a))
+            .child(
+                div()
+                    .text_color(rgb(0xfafafa))
+                    .text_size(px(16.0))
+                    .child("Info"),
+            );
+        match &self.info {
+            Some((_, Ok(info))) => {
+                for (label, value) in &info.rows {
+                    panel = panel.child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .text_size(px(12.0))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_color(rgb(0xa1a1aa))
+                                    .child(*label),
+                            )
+                            .child(
+                                div()
+                                    .text_color(rgb(0xe4e4e7))
+                                    .truncate()
+                                    .child(value.clone()),
+                            ),
+                    );
+                }
+                let max = info.histogram.iter().copied().max().unwrap_or(0);
+                let bars = info.histogram.into_iter().map(|count| {
+                    let fraction = if max == 0 {
+                        0.0
+                    } else {
+                        count as f32 / max as f32
+                    };
+                    div().flex_1().h(relative(fraction)).bg(rgb(0x60a5fa))
+                });
+                panel = panel.child(
+                    div()
+                        .mt(px(8.0))
+                        .text_color(rgb(0xa1a1aa))
+                        .text_size(px(12.0))
+                        .child("Histogram"),
+                );
+                panel = panel.child(
+                    div()
+                        .h(px(120.0))
+                        .flex()
+                        .items_end()
+                        .gap(px(1.0))
+                        .children(bars),
+                );
+            }
+            Some((_, Err(error))) => {
+                panel = panel.child(
+                    div()
+                        .text_color(rgb(0xf87171))
+                        .text_size(px(12.0))
+                        .child(error.clone()),
+                );
+            }
+            None => {
+                panel = panel.child(
+                    div()
+                        .text_color(rgb(0xa1a1aa))
+                        .text_size(px(12.0))
+                        .child("Loading…"),
+                );
+            }
+        }
+        panel
+    }
+
+    fn toggle_info(&mut self, cx: &mut Context<Self>) {
+        self.show_info = !self.show_info;
+        if self.show_info {
+            self.load_info(cx);
+        } else {
+            self.info = None;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn on_next(&mut self, _: &Next, window: &mut Window, cx: &mut Context<Self>) {
+        self.navigate(true, window, cx);
+    }
+
+    pub(super) fn on_prev(&mut self, _: &Prev, window: &mut Window, cx: &mut Context<Self>) {
+        self.navigate(false, window, cx);
+    }
+
+    pub(super) fn on_edit(&mut self, _: &Edit, _: &mut Window, cx: &mut Context<Self>) {
+        self.enter_editor(cx);
+    }
+
+    fn navigate(&mut self, next: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let target = if next {
+            self.visible
+                .iter()
+                .copied()
+                .find(|index| *index > self.current)
+        } else {
+            self.visible
+                .iter()
+                .rev()
+                .copied()
+                .find(|index| *index < self.current)
+        };
+        if let Some(index) = target {
+            self.set_current(index, window, cx);
+        }
+    }
+
+    pub(super) fn on_back(&mut self, _: &Back, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editor_is_saving() {
+            return;
+        }
+        if matches!(&self.screen, Screen::Editor(_)) {
+            self.cancel_editor(cx);
+            return;
+        }
+        if self.fullscreen {
+            self.fullscreen = false;
+            window.toggle_fullscreen();
+        } else {
+            self.screen = Screen::Gallery;
+            self.reset_view();
+            if let Some(folder) = &self.folder {
+                self.title = format!(
+                    "Pixora — {}",
+                    folder.file_name().unwrap_or_default().to_string_lossy()
+                );
+            }
+            window.focus(&self.focus, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn on_toggle_fullscreen(
+        &mut self,
+        _: &ToggleFullscreen,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.fullscreen = !self.fullscreen;
+        window.toggle_fullscreen();
+        cx.notify();
+    }
+
+    pub(super) fn on_zoom_in(&mut self, _: &ZoomIn, _: &mut Window, cx: &mut Context<Self>) {
+        self.zoom_by(1.25, cx);
+    }
+
+    pub(super) fn on_zoom_out(&mut self, _: &ZoomOut, _: &mut Window, cx: &mut Context<Self>) {
+        self.zoom_by(1.0 / 1.25, cx);
+    }
+
+    pub(super) fn on_zoom_fit(&mut self, _: &ZoomFit, _: &mut Window, cx: &mut Context<Self>) {
+        self.reset_view();
+        cx.notify();
+    }
+
+    pub(super) fn on_toggle_info(
+        &mut self,
+        _: &ToggleInfo,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_info(cx);
+    }
+
+    fn zoom_by(&mut self, factor: f32, cx: &mut Context<Self>) {
+        self.zoom = (self.zoom * factor).clamp(1.0, 8.0);
+        if self.zoom == 1.0 {
+            self.pan = point(px(0.0), px(0.0));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn on_pick(&mut self, _: &Pick, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_flag(Flag::Pick, true, Some(window), cx);
+    }
+
+    pub(super) fn on_reject(&mut self, _: &Reject, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_flag(Flag::Reject, true, Some(window), cx);
+    }
+
+    pub(super) fn on_unflag(&mut self, _: &Unflag, _: &mut Window, cx: &mut Context<Self>) {
+        self.set_flag(Flag::None, false, None, cx);
+    }
+
+    pub(super) fn on_rate0(&mut self, _: &Rate0, _: &mut Window, cx: &mut Context<Self>) {
+        self.set_stars(0, cx);
+    }
+
+    pub(super) fn on_rate1(&mut self, _: &Rate1, _: &mut Window, cx: &mut Context<Self>) {
+        self.set_stars(1, cx);
+    }
+
+    pub(super) fn on_rate2(&mut self, _: &Rate2, _: &mut Window, cx: &mut Context<Self>) {
+        self.set_stars(2, cx);
+    }
+
+    pub(super) fn on_rate3(&mut self, _: &Rate3, _: &mut Window, cx: &mut Context<Self>) {
+        self.set_stars(3, cx);
+    }
+
+    pub(super) fn on_rate4(&mut self, _: &Rate4, _: &mut Window, cx: &mut Context<Self>) {
+        self.set_stars(4, cx);
+    }
+
+    pub(super) fn on_rate5(&mut self, _: &Rate5, _: &mut Window, cx: &mut Context<Self>) {
+        self.set_stars(5, cx);
+    }
+
+    fn set_stars(&mut self, stars: u8, cx: &mut Context<Self>) {
+        let Some(path) = self.current_path() else {
+            return;
+        };
+        let mut mark = self.marks.get(&path);
+        mark.stars = stars.min(5);
+        if let Err(error) = self.marks.set(&path, mark) {
+            self.notify(gpui_kit::component::notification::Notification::error(
+                format!("Could not save rating: {error}"),
+            ));
+        }
+        self.recompute_visible();
+        cx.notify();
+    }
+
+    fn set_flag(
+        &mut self,
+        flag: Flag,
+        advance: bool,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = self.current_path() else {
+            return;
+        };
+        let mut mark = self.marks.get(&path);
+        mark.flag = flag;
+        if let Err(error) = self.marks.set(&path, mark) {
+            self.notify(gpui_kit::component::notification::Notification::error(
+                format!("Could not save rating: {error}"),
+            ));
+        }
+        if advance
+            && flag != Flag::None
+            && let Some(window) = window
+        {
+            self.navigate(true, window, cx);
+        }
+        self.recompute_visible();
+        cx.notify();
+    }
+
+    fn toggle_flag(&mut self, flag: Flag, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self
+            .current_path()
+            .map(|path| self.marks.get(&path).flag)
+            .unwrap_or(Flag::None);
+        let next = if current == flag { Flag::None } else { flag };
+        self.set_flag(next, next != Flag::None, Some(window), cx);
+    }
+}
+
+/// Photo rectangle inside the viewer area. Clamps `pan` so a zoomed photo slides up to its edges
+/// but never past them, and an axis that fits inside the area stays centred (like Windows Photos).
+fn image_bounds(
+    dimensions: Option<(u32, u32)>,
+    area: Size<Pixels>,
+    zoom: f32,
+    pan: &mut gpui_kit::Point<Pixels>,
+) -> Bounds<Pixels> {
+    let area_width = f32::from(area.width);
+    let area_height = f32::from(area.height);
+    let (width, height) = if let Some((image_width, image_height)) = dimensions {
+        let image_width = image_width as f32;
+        let image_height = image_height as f32;
+        let scale = (area_width / image_width)
+            .min(area_height / image_height)
+            .min(1.0);
+        (image_width * scale, image_height * scale)
+    } else {
+        (area_width, area_height)
+    };
+    let width = width * zoom;
+    let height = height * zoom;
+    let limit_x = ((width - area_width) / 2.0).max(0.0);
+    let limit_y = ((height - area_height) / 2.0).max(0.0);
+    pan.x = px(f32::from(pan.x).clamp(-limit_x, limit_x));
+    pan.y = px(f32::from(pan.y).clamp(-limit_y, limit_y));
+    Bounds {
+        origin: point(
+            px((area_width - width) / 2.0 + f32::from(pan.x)),
+            px((area_height - height) / 2.0 + f32::from(pan.y)),
+        ),
+        size: size(px(width), px(height)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fit_does_not_upscale_small_images() {
+        let bounds = image_bounds(
+            Some((100, 50)),
+            size(px(1000.0), px(800.0)),
+            1.0,
+            &mut point(px(0.0), px(0.0)),
+        );
+        assert_eq!(f32::from(bounds.size.width), 100.0);
+        assert_eq!(f32::from(bounds.size.height), 50.0);
+        assert_eq!(f32::from(bounds.origin.x), 450.0);
+        assert_eq!(f32::from(bounds.origin.y), 375.0);
+    }
+
+    #[test]
+    fn pan_stops_at_photo_edges_and_keeps_small_axis_centred() {
+        // 1000x500 photo zoomed 2x -> 2000x1000 inside a 1000x800 area
+        let mut pan = point(px(900.0), px(-500.0));
+        let bounds = image_bounds(
+            Some((1000, 500)),
+            size(px(1000.0), px(800.0)),
+            2.0,
+            &mut pan,
+        );
+        assert_eq!((f32::from(pan.x), f32::from(pan.y)), (500.0, -100.0));
+        assert_eq!(f32::from(bounds.origin.x), 0.0);
+        assert_eq!(f32::from(bounds.origin.y + bounds.size.height), 800.0);
+
+        // 1.2x zoom: 1200x600, height fits so vertical pan snaps back to centre
+        let mut pan = point(px(0.0), px(150.0));
+        let bounds = image_bounds(
+            Some((1000, 500)),
+            size(px(1000.0), px(800.0)),
+            1.2,
+            &mut pan,
+        );
+        assert_eq!(f32::from(pan.y), 0.0);
+        assert_eq!(f32::from(bounds.origin.y), 100.0);
+    }
+}
