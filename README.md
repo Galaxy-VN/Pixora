@@ -4,7 +4,31 @@
 
 <h1 align="center">Pixora</h1>
 
-<p align="center">A fast, lightweight photo viewer for Windows, built in Rust with GPUI, made to replace Windows Photos.</p>
+<p align="center">
+  <b>A fast, lightweight photo viewer for Windows.</b><br>
+  Built in Rust with GPUI, made to replace Windows Photos.
+</p>
+
+<p align="center">
+  <a href="https://github.com/Galaxy-VN/Pixora/releases/latest"><img src="https://img.shields.io/github/v/release/Galaxy-VN/Pixora?style=flat-square&color=f97316&label=release" alt="Latest release"></a>
+  <a href="https://github.com/Galaxy-VN/Pixora/releases"><img src="https://img.shields.io/github/downloads/Galaxy-VN/Pixora/total?style=flat-square&color=f97316" alt="Downloads"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/Galaxy-VN/Pixora?style=flat-square&color=27272a" alt="License: MIT"></a>
+  <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D4?style=flat-square" alt="Platform: Windows 10 | 11">
+  <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/built%20with-Rust-000000?style=flat-square&logo=rust&logoColor=white" alt="Built with Rust"></a>
+  <a href="https://www.gpui.rs"><img src="https://img.shields.io/badge/UI-GPUI-27272a?style=flat-square" alt="UI: GPUI"></a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/Galaxy-VN/Pixora/releases/latest"><img src="https://img.shields.io/badge/Download-Pixora%20for%20Windows-f97316?style=for-the-badge" alt="Download Pixora for Windows"></a>
+</p>
+
+<p align="center">
+  <a href="#features">Features</a> ·
+  <a href="#install">Install</a> ·
+  <a href="#keyboard-shortcuts-viewer">Shortcuts</a> ·
+  <a href="#build-from-source">Build</a> ·
+  <a href="#license">License</a>
+</p>
 
 ## Features
 

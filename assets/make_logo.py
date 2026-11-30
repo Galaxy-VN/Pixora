@@ -1,20 +1,19 @@
 """Regenerates assets/logo.png and assets/pixora.ico (needs Pillow + numpy).
 
-Style: "soft depth" (whisper-soft gradient, faint gloss, matte noise) on a warm earthy palette.
+Style: "soft depth" dark charcoal tile, white photo frame with a Rust-orange scene and a warm glow.
 """
 from pathlib import Path
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFilter
+from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
 HERE = Path(__file__).parent
 S = 2048  # drawn at 2x of the 1024 design grid, downsampled for clean edges
 K = S / 1024
 
-SIENNA_TOP, SIENNA_BOTTOM = (233, 137, 88), (190, 84, 58)
-CREAM, PEACH = (255, 247, 236), (246, 214, 190)
-TEAL_TOP, TEAL_BOTTOM, TEAL_HILL = (52, 120, 113), (28, 78, 74), (124, 178, 160)
-AMBER = (246, 178, 90)
+TILE_TOP, TILE_BOTTOM = (46, 46, 52), (11, 11, 13)
+FRAME, FRAME_INSIDE = (244, 244, 245), (18, 18, 21)
+ORANGE_LIGHT, ORANGE_DARK, GLOW = (255, 164, 90), (238, 90, 20), (255, 122, 46)
 
 
 def u(v):
@@ -29,11 +28,11 @@ def squircle_mask(margin, n=5.0):
     return Image.fromarray((inside * 255).astype(np.uint8), "L")
 
 
-def vertical(top, bottom, size=S):
-    t = np.linspace(0, 1, size)[:, None, None]
+def vertical(top, bottom, y0=0, y1=1024):
+    """Full-canvas vertical gradient running from design-grid row y0 to y1."""
+    t = np.clip((np.arange(S) - u(y0)) / max(u(y1) - u(y0), 1), 0, 1)[:, None, None]
     rgb = np.array(top) + (np.array(bottom) - np.array(top)) * t
-    rgb = np.repeat(rgb, size, axis=1).astype(np.uint8)
-    return Image.fromarray(rgb, "RGB").convert("RGBA")
+    return Image.fromarray(np.repeat(rgb, S, axis=1).astype(np.uint8), "RGB").convert("RGBA")
 
 
 def rounded(box, radius):
@@ -42,61 +41,75 @@ def rounded(box, radius):
     return m
 
 
+def faded(mask, alpha):
+    return mask.point(lambda a: a * alpha // 255)
+
+
 def shadow(mask, dy, blur, alpha):
-    layer = Image.new("RGBA", (S, S), (60, 20, 10, 0))
-    layer.putalpha(mask.point(lambda a: a * alpha // 255))
+    layer = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+    layer.putalpha(faded(mask, alpha))
     moved = Image.new("RGBA", (S, S), (0, 0, 0, 0))
     moved.paste(layer, (0, u(dy)))
     return moved.filter(ImageFilter.GaussianBlur(u(blur)))
 
 
+def glow(cx, cy, radius, alpha):
+    y, x = np.mgrid[0:S, 0:S]
+    d = np.hypot(x - u(cx), y - u(cy)) / u(radius)
+    a = (np.clip(1 - d, 0, 1) ** 2 * alpha).astype(np.uint8)
+    layer = Image.new("RGBA", (S, S), GLOW + (0,))
+    layer.putalpha(Image.fromarray(a, "L"))
+    return layer
+
+
 def photo_card(box, frame, radius):
-    """Cream card with a teal landscape (sun + hill) inside; returns (rgba, outer mask)."""
+    """White frame around a dark photo with an orange sun and mountains; returns (rgba, outer mask)."""
     outer = rounded(box, radius)
-    inner_box = (box[0] + frame, box[1] + frame, box[2] - frame, box[3] - frame)
-    inner = rounded(inner_box, radius - frame * 0.6)
+    x0, y0, x1, y1 = box[0] + frame, box[1] + frame, box[2] - frame, box[3] - frame
+    inner = rounded((x0, y0, x1, y1), radius - frame * 0.6)
     card = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-    card.paste(CREAM + (255,), (0, 0), outer)
-    scene = vertical(TEAL_TOP, TEAL_BOTTOM)
-    d = ImageDraw.Draw(scene)
-    x0, y0, x1, y1 = inner_box
+    card.paste(FRAME + (255,), (0, 0), outer)
+    card.paste(FRAME_INSIDE + (255,), (0, 0), inner)
+
     w, h = x1 - x0, y1 - y0
-    cx, cy, r = x0 + w * 0.70, y0 + h * 0.32, h * 0.15
-    d.ellipse([u(cx - r), u(cy - r), u(cx + r), u(cy + r)], fill=AMBER)
-    hill = [(x0 - 10, y1 + 10), (x0 - 10, y0 + h * 0.78)]
-    hill += [(x0 + w * t / 40, y0 + h * (0.78 - 0.30 * np.sin(np.pi * t / 40) ** 2)) for t in range(41)]
-    hill += [(x1 + 10, y0 + h * 0.62), (x1 + 10, y1 + 10)]
-    d.polygon([(u(x), u(y)) for x, y in hill], fill=TEAL_HILL)
-    card.paste(scene, (0, 0), inner)
+    shapes = Image.new("L", (S, S), 0)
+    d = ImageDraw.Draw(shapes)
+    cx, cy, r = x0 + w * 0.72, y0 + h * 0.30, h * 0.14
+    d.ellipse([u(cx - r), u(cy - r), u(cx + r), u(cy + r)], fill=255)
+    peaks = [(x0 - 10, y1 + 10), (x0 - 10, y0 + h * 0.80), (x0 + w * 0.34, y0 + h * 0.40),
+             (x0 + w * 0.58, y0 + h * 0.70), (x0 + w * 0.76, y0 + h * 0.54), (x1 + 10, y0 + h * 0.84),
+             (x1 + 10, y1 + 10)]
+    d.polygon([(u(x), u(y)) for x, y in peaks], fill=255)
+    orange = vertical(ORANGE_LIGHT, ORANGE_DARK, y0, y1)
+    card.paste(orange, (0, 0), ImageChops.multiply(shapes, inner))
     return card, outer
 
 
 def render(detailed):
     base = squircle_mask(36)
     icon = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-    bg = vertical(SIENNA_TOP, SIENNA_BOTTOM)
+    bg = vertical(TILE_TOP, TILE_BOTTOM)
     if detailed:  # matte grain; dropped at tiny sizes where it only adds mud
-        grain = np.random.default_rng(7).normal(0, 5, (S, S, 1))
+        grain = np.random.default_rng(7).normal(0, 3.5, (S, S, 1))
         bg = Image.fromarray(np.clip(np.asarray(bg, float)[..., :3] + grain, 0, 255).astype(np.uint8)).convert("RGBA")
     icon.paste(bg, (0, 0), base)
 
-    # faint top gloss
-    gloss = Image.new("RGBA", (S, S), (255, 255, 255, 0))
-    fade = np.clip(1 - np.linspace(0, 1, S) / 0.55, 0, 1) ** 2 * 46
-    gloss.putalpha(Image.fromarray(np.repeat(fade[:, None], S, axis=1).astype(np.uint8), "L"))
-    icon.paste(Image.alpha_composite(icon, gloss), (0, 0), base)
+    # soft depth: faint light rim along the top edge, warm glow behind the glyph
+    rim = ImageChops.subtract(base, ImageChops.offset(base, 0, u(5))).filter(ImageFilter.GaussianBlur(u(2)))
+    icon.paste((255, 255, 255, 255), (0, 0), faded(rim, 70))
+    icon.paste(Image.alpha_composite(icon, glow(512, 560, 480, 210 if detailed else 150)), (0, 0), base)
 
     if detailed:
-        back = Image.new("RGBA", (S, S), PEACH + (255,))
-        back.putalpha(rounded((272, 282, 812, 702), 70))
+        back = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+        ring = ImageChops.subtract(rounded((272, 282, 812, 702), 70), rounded((294, 304, 790, 680), 50))
+        back.paste(ORANGE_DARK + (255,), (0, 0), faded(ring, 200))
         back = back.rotate(10, resample=Image.BICUBIC, center=(u(542), u(492)))
-        icon.alpha_composite(shadow(back.getchannel("A"), 14, 24, 70))
         icon.alpha_composite(back)
         box, frame, radius = (232, 332, 792, 772), 34, 72
     else:
-        box, frame, radius = (168, 248, 856, 776), 58, 96
+        box, frame, radius = (168, 248, 856, 776), 60, 96
     front, front_mask = photo_card(box, frame, radius)
-    icon.alpha_composite(shadow(front_mask, 22, 30, 110))
+    icon.alpha_composite(shadow(front_mask, 22, 30, 130))
     icon.alpha_composite(front)
     return icon.resize((1024, 1024), Image.LANCZOS)
 
