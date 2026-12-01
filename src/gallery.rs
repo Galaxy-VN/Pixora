@@ -99,27 +99,23 @@ pub(super) fn convert_submenu(
 ) -> PopupMenu {
     let view = view.clone();
     let path = path.to_path_buf();
-    menu.submenu("Convert to", window, cx, move |sub, window, cx| {
+    menu.submenu("Convert to", window, cx, move |sub, window, _| {
+        // Flat on purpose: a third menu level opens over its parent instead of beside it.
         let sub = [Target::Png, Target::Jpg, Target::Webp]
             .into_iter()
             .fold(sub, |sub, target| {
-                let view = view.clone();
-                let path = path.clone();
-                sub.submenu(target.label(), window, cx, move |scales, window, _| {
-                    SCALES.into_iter().fold(scales, |scales, scale| {
-                        scales.item(
-                            path_item(
-                                format!("{scale}%"),
-                                &view,
-                                window,
-                                &path,
-                                move |this, p, _, cx| {
-                                    this.start_conversion(p.to_path_buf(), target, scale, cx)
-                                },
-                            )
-                            .disabled(is_noop(&path, target, scale)),
-                        )
-                    })
+                SCALES.into_iter().fold(sub, |sub, scale| {
+                    let label = if scale == 100 {
+                        target.label().to_owned()
+                    } else {
+                        format!("{} {scale}%", target.label())
+                    };
+                    sub.item(
+                        path_item(label, &view, window, &path, move |this, p, _, cx| {
+                            this.start_conversion(p.to_path_buf(), target, scale, cx)
+                        })
+                        .disabled(is_noop(&path, target, scale)),
+                    )
                 })
             })
             .separator();
