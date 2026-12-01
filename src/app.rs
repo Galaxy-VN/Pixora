@@ -6,13 +6,13 @@ use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_kit::component::{WindowExt, notification::Notification};
 use gpui_kit::{
     App, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    ParentElement, Pixels, Point, Render, RenderImage, RetainAllImageCache, Styled, Task, Window,
-    div, point, px, rgb,
+    ParentElement, Pixels, Point, PromptLevel, Render, RenderImage, RetainAllImageCache, Styled,
+    Task, Window, div, point, px, rgb,
 };
 
 use crate::editor::EditSession;
-use crate::info::{PhotoInfo, read_info};
 use crate::gallery::ThumbSize;
+use crate::info::{PhotoInfo, read_info};
 use crate::marks::{Flag, Mark, Marks, store_path};
 use crate::scan::{SortKey, recycle_file, scan_folder, sort_images};
 use crate::thumbs::{decode_thumbnail, read_dimensions};
@@ -429,6 +429,128 @@ impl PixoraApp {
         if self.title != self.last_title {
             window.set_window_title(&self.title);
             self.last_title = self.title.clone();
+        }
+    }
+
+    pub(super) fn update_mark(
+        &mut self,
+        path: &Path,
+        edit: impl FnOnce(&mut Mark),
+        cx: &mut Context<Self>,
+    ) {
+        let mut mark = self.marks.get(path);
+        edit(&mut mark);
+        if let Err(error) = self.marks.set(path, mark) {
+            self.notify(Notification::error(format!(
+                "Could not save rating: {error}"
+            )));
+        }
+        self.recompute_visible();
+        cx.notify();
+    }
+
+    pub(super) fn set_sort(&mut self, key: SortKey, descending: bool, cx: &mut Context<Self>) {
+        let current = self.current_path();
+        self.sort_key = key;
+        self.sort_descending = descending;
+        sort_images(&mut self.images, key, descending);
+        self.recompute_visible();
+        self.current = current
+            .and_then(|path| self.images.iter().position(|p| *p == path))
+            .unwrap_or(0);
+        cx.notify();
+    }
+
+    /// Drops `path` from the in-memory list after it left the folder.
+    fn remove_image(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.images.iter().position(|p| p == path) else {
+            return;
+        };
+        let viewing = matches!(self.screen, Screen::Viewer) && self.current == index;
+        let next = successor_after_removal(&self.visible, index);
+        self.images.remove(index);
+        self.thumb_requests.remove(path);
+        self.thumb_order.retain(|p| p != path);
+        if let Some(ThumbState::Ready(image)) = self.thumbs.remove(path) {
+            self.pending_dropped_images.push(image);
+        }
+        self.recompute_visible();
+        if viewing {
+            match next {
+                Some(i) => self.set_current(i, window, cx),
+                None => self.show_gallery(window, cx),
+            }
+        } else if self.current > index {
+            self.current -= 1;
+        }
+        self.current = self.current.min(self.images.len().saturating_sub(1));
+        cx.notify();
+    }
+
+    pub(super) fn prompt_recycle(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let receiver = window.prompt(
+            PromptLevel::Warning,
+            &format!("Move \"{name}\" to the Recycle Bin?"),
+            Some("You can restore it from the Recycle Bin."),
+            &["Move to Recycle Bin", "Cancel"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(0) = receiver.await {
+                this.update_in(cx, |this, window, cx| this.recycle(path, window, cx))
+                    .ok();
+            }
+        })
+        .detach();
+    }
+
+    fn recycle(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        match recycle_file(Path::new(&display_path(&path))) {
+            Ok(()) => {
+                self.remove_image(&path, window, cx);
+                self.notify(Notification::success(format!(
+                    "Moved \"{name}\" to the Recycle Bin"
+                )));
+            }
+            Err(error) => self.notify(Notification::error(format!(
+                "Could not move \"{name}\" to the Recycle Bin: {error}"
+            ))),
+        }
+        cx.notify();
+    }
+
+    pub(super) fn on_refresh(&mut self, _: &Refresh, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(folder) = self.folder.clone() else {
+            return;
+        };
+        match self.screen {
+            Screen::Gallery => self.open_folder(folder, None, cx),
+            Screen::Viewer => self.open_folder(folder, self.current_path(), cx),
+            Screen::Editor(_) => {}
+        }
+    }
+
+    pub(super) fn on_move_to_recycle_bin(
+        &mut self,
+        _: &MoveToRecycleBin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(self.screen, Screen::Viewer)
+            && let Some(path) = self.current_path()
+        {
+            self.prompt_recycle(path, window, cx);
         }
     }
 }

@@ -23,6 +23,71 @@ pub(crate) enum ThumbSize {
     Medium,
 }
 
+impl ThumbSize {
+    fn tile(self) -> f32 {
+        match self {
+            Self::Small => 144.0,
+            Self::Medium => 208.0,
+        }
+    }
+
+    fn thumb(self) -> f32 {
+        match self {
+            Self::Small => 128.0,
+            Self::Medium => 192.0,
+        }
+    }
+}
+
+fn filter_index(filters: &[(Filter, &str, usize)], active: Filter) -> usize {
+    filters.iter().position(|f| f.0 == active).unwrap_or(0)
+}
+
+fn toggle_flag(mark: &mut Mark, flag: Flag) {
+    mark.flag = if mark.flag == flag { Flag::None } else { flag };
+}
+
+/// A menu item that runs `f` on the app; the menu builder re-runs on every open, so this stays cheap.
+fn app_item(
+    label: impl Into<SharedString>,
+    view: &Entity<PixoraApp>,
+    window: &mut Window,
+    f: impl Fn(&mut PixoraApp, &mut Window, &mut Context<PixoraApp>) + 'static,
+) -> PopupMenuItem {
+    PopupMenuItem::new(label).on_click(
+        window.listener_for(view, move |this, _: &ClickEvent, window, cx| {
+            f(this, window, cx)
+        }),
+    )
+}
+
+/// Like `app_item`, but hands the handler the tile's path (tiles can outlive an index shift).
+fn path_item(
+    label: impl Into<SharedString>,
+    view: &Entity<PixoraApp>,
+    window: &mut Window,
+    path: &Path,
+    f: impl Fn(&mut PixoraApp, &Path, &mut Window, &mut Context<PixoraApp>) + 'static,
+) -> PopupMenuItem {
+    let path = path.to_path_buf();
+    app_item(label, view, window, move |this, window, cx| {
+        f(this, &path, window, cx)
+    })
+}
+
+/// "Show in File Explorer" and "Copy path" for a file or folder.
+pub(super) fn path_items(menu: PopupMenu, path: &Path) -> PopupMenu {
+    let reveal = display_path(path);
+    let copy = reveal.clone();
+    menu.item(
+        PopupMenuItem::new("Show in File Explorer")
+            .on_click(move |_, _, cx| cx.reveal_path(Path::new(&reveal))),
+    )
+    .item(PopupMenuItem::new("Copy path").on_click(move |_, _, cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+    }))
+}
+
 impl PixoraApp {
     pub(crate) fn render_gallery(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let up = self
@@ -515,7 +580,94 @@ impl PixoraApp {
                     if mark.flag == Flag::Reject {
                         tile = tile.opacity(0.5);
                     }
-                    row = row.child(tile);
+                    let menu_view = cx.entity();
+                    let menu_path = path.clone();
+                    let editable = is_editable(&path);
+                    row = row.child(tile.context_menu(move |menu, window, cx| {
+                        let rating_view = menu_view.clone();
+                        let rating_path = menu_path.clone();
+                        let menu = menu
+                            .item(path_item(
+                                "Open",
+                                &menu_view,
+                                window,
+                                &menu_path,
+                                |this, p, window, cx| {
+                                    if let Some(i) = this.images.iter().position(|x| x == p) {
+                                        this.open_viewer(i, window, cx);
+                                    }
+                                },
+                            ))
+                            .item(
+                                path_item(
+                                    "Edit",
+                                    &menu_view,
+                                    window,
+                                    &menu_path,
+                                    |this, p, window, cx| {
+                                        if let Some(i) = this.images.iter().position(|x| x == p) {
+                                            this.open_viewer(i, window, cx);
+                                            this.enter_editor(cx);
+                                        }
+                                    },
+                                )
+                                .disabled(!editable),
+                            )
+                            .separator()
+                            .item(
+                                path_item(
+                                    "Pick",
+                                    &menu_view,
+                                    window,
+                                    &menu_path,
+                                    |this, p, _, cx| {
+                                        this.update_mark(p, |m| toggle_flag(m, Flag::Pick), cx);
+                                    },
+                                )
+                                .checked(mark.flag == Flag::Pick),
+                            )
+                            .item(
+                                path_item(
+                                    "Reject",
+                                    &menu_view,
+                                    window,
+                                    &menu_path,
+                                    |this, p, _, cx| {
+                                        this.update_mark(p, |m| toggle_flag(m, Flag::Reject), cx);
+                                    },
+                                )
+                                .checked(mark.flag == Flag::Reject),
+                            )
+                            .submenu("Rating", window, cx, move |sub, window, _| {
+                                (0..=5u8).fold(sub, |sub, stars| {
+                                    let label = match stars {
+                                        0 => "No rating".to_owned(),
+                                        1 => "1 star".to_owned(),
+                                        n => format!("{n} stars"),
+                                    };
+                                    sub.item(
+                                        path_item(
+                                            label,
+                                            &rating_view,
+                                            window,
+                                            &rating_path,
+                                            move |this, p, _, cx| {
+                                                this.update_mark(p, |m| m.stars = stars, cx);
+                                            },
+                                        )
+                                        .checked(mark.stars == stars),
+                                    )
+                                })
+                            })
+                            .separator();
+                        path_items(menu, &menu_path).separator().item(path_item(
+                            "Move to Recycle Bin…",
+                            &menu_view,
+                            window,
+                            &menu_path,
+                            |this, p, window, cx| this.prompt_recycle(p.to_path_buf(), window, cx),
+                        ))
+                    }));
                 }
             }
             rows.push(row);

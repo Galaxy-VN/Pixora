@@ -61,6 +61,44 @@ pub fn scan_folder(dir: &Path) -> io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
     Ok((subdirs, images))
 }
 
+fn name_key(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_lowercase()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SortKey {
+    Name,
+    Modified,
+    Size,
+}
+
+impl SortKey {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Name => "Name",
+            Self::Modified => "Date modified",
+            Self::Size => "Size",
+        }
+    }
+}
+
+/// Sorts photos in place; ties fall back to case-insensitive name.
+pub fn sort_images(images: &mut [PathBuf], key: SortKey, descending: bool) {
+    match key {
+        SortKey::Name => images.sort_by_cached_key(|p| name_key(p)),
+        SortKey::Modified => images
+            .sort_by_cached_key(|p| (fs::metadata(p).and_then(|m| m.modified()).ok(), name_key(p))),
+        SortKey::Size => images
+            .sort_by_cached_key(|p| (fs::metadata(p).map(|m| m.len()).unwrap_or(0), name_key(p))),
+    }
+    if descending {
+        images.reverse();
+    }
+}
+
 pub fn unique_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
     if ext.is_empty() {
         let candidate = dir.join(stem);

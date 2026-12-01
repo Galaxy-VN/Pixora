@@ -1,10 +1,5 @@
 use std::path::Path;
 
-use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::{Disableable, Selectable};
-use gpui_kit::{
-};
 use super::app::{BAR_TINT, DarkButtonExt, PixoraApp, SURFACE_TINT, Screen};
 use super::gallery::path_items;
 use super::marks::Flag;
@@ -14,6 +9,15 @@ use super::thumbs::decode_gif;
 use crate::{
     Back, Edit, MoveToRecycleBin, Next, Pick, Prev, Rate0, Rate1, Rate2, Rate3, Rate4, Rate5,
     Refresh, Reject, ToggleFullscreen, ToggleInfo, Unflag, ZoomFit, ZoomIn, ZoomOut,
+};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::menu::DropdownMenu;
+use gpui_kit::component::{Disableable, Selectable};
+use gpui_kit::{
+    Anchor, AppContext, Bounds, Context, Div, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, Pixels, Size, Styled, StyledImage, Window, div, image_cache, img, point, px,
+    relative, rgb, rgba, size,
 };
 
 impl PixoraApp {
