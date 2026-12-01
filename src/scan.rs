@@ -56,14 +56,8 @@ pub fn scan_folder(dir: &Path) -> io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
         }
     }
 
-    let by_name = |path: &PathBuf| {
-        path.file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_lowercase()
-    };
-    subdirs.sort_by_cached_key(by_name);
-    images.sort_by_cached_key(by_name);
+    subdirs.sort_by_cached_key(|p| name_key(p));
+    images.sort_by_cached_key(|p| name_key(p));
     Ok((subdirs, images))
 }
 
@@ -137,6 +131,36 @@ pub(crate) fn move_no_replace(from: &Path, to: &Path) -> io::Result<()> {
     };
     if moved == 0 {
         Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// Sends one file to the Recycle Bin. `path` must not carry the `\\?\` prefix (the shell API rejects it).
+pub fn recycle_file(path: &Path) -> io::Result<()> {
+    use windows_sys::Win32::UI::Shell::{
+        FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_WANTNUKEWARNING, SHFILEOPSTRUCTW,
+        SHFileOperationW,
+    };
+
+    // The shell API needs a double-null-terminated list.
+    let from = path
+        .as_os_str()
+        .encode_wide()
+        .chain([0, 0])
+        .collect::<Vec<_>>();
+    let mut op = SHFILEOPSTRUCTW {
+        wFunc: FO_DELETE,
+        pFrom: from.as_ptr(),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING) as u16,
+        ..Default::default()
+    };
+    // SAFETY: `from` is double-null-terminated and outlives the call; `op` is fully initialised.
+    let code = unsafe { SHFileOperationW(&mut op) };
+    if code != 0 {
+        Err(io::Error::other(format!("shell error {code}")))
+    } else if op.fAnyOperationsAborted != 0 {
+        Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"))
     } else {
         Ok(())
     }
@@ -250,5 +274,37 @@ mod tests {
         assert!(is_image(&path));
         let (_, images) = scan_folder(&temp.0).expect("scan folder");
         assert_eq!(images, vec![path]);
+    }
+
+    #[test]
+    fn sort_images_orders_by_key() {
+        use std::time::{Duration, SystemTime};
+
+        let temp = TempDir::new("sort");
+        let mut images = Vec::new();
+        for (name, bytes, secs) in [("b.jpg", 3, 100), ("a.jpg", 10, 300), ("c.jpg", 1, 200)] {
+            let path = temp.0.join(name);
+            fs::write(&path, vec![0u8; bytes]).expect("write photo");
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .and_then(|f| f.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(secs)))
+                .expect("set mtime");
+            images.push(path);
+        }
+
+        let order = |key, descending| {
+            let mut sorted = images.clone();
+            sort_images(&mut sorted, key, descending);
+            sorted
+                .iter()
+                .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(order(SortKey::Name, false), ["a.jpg", "b.jpg", "c.jpg"]);
+        assert_eq!(order(SortKey::Name, true), ["c.jpg", "b.jpg", "a.jpg"]);
+        assert_eq!(order(SortKey::Modified, false), ["b.jpg", "c.jpg", "a.jpg"]);
+        assert_eq!(order(SortKey::Size, false), ["c.jpg", "b.jpg", "a.jpg"]);
+        assert_eq!(order(SortKey::Size, true), ["a.jpg", "b.jpg", "c.jpg"]);
     }
 }

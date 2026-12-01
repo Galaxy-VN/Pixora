@@ -12,9 +12,11 @@ use gpui_kit::{
 
 use crate::editor::EditSession;
 use crate::info::{PhotoInfo, read_info};
-use crate::marks::{Flag, Marks, store_path};
-use crate::scan::scan_folder;
+use crate::gallery::ThumbSize;
+use crate::marks::{Flag, Mark, Marks, store_path};
+use crate::scan::{SortKey, recycle_file, scan_folder, sort_images};
 use crate::thumbs::{decode_thumbnail, read_dimensions};
+use crate::{MoveToRecycleBin, Refresh};
 
 /// Dark tints over the Acrylic-blurred window: low enough that what is behind shows through,
 /// high enough that text and photos stay readable.
@@ -63,6 +65,9 @@ pub struct PixoraApp {
     pub(super) images: Vec<PathBuf>,
     pub(super) visible: Vec<usize>,
     pub(super) filter: Filter,
+    pub(super) sort_key: SortKey,
+    pub(super) sort_descending: bool,
+    pub(super) thumb_size: ThumbSize,
     pub(super) marks: Marks,
     pub(super) screen: Screen,
     pub(super) current: usize,
@@ -101,6 +106,9 @@ impl PixoraApp {
             images: Vec::new(),
             visible: Vec::new(),
             filter: Filter::All,
+            sort_key: SortKey::Name,
+            sort_descending: false,
+            thumb_size: ThumbSize::Medium,
             marks: Marks::load(store_path()),
             screen: Screen::Gallery,
             current: 0,
@@ -171,6 +179,7 @@ impl PixoraApp {
         self.folder = Some(dir.clone());
         self.subdirs = subdirs;
         self.images = images;
+        sort_images(&mut self.images, self.sort_key, self.sort_descending);
         self.recompute_visible();
 
         let selected = select
@@ -431,6 +440,16 @@ pub(super) fn display_path(path: &Path) -> String {
     text.strip_prefix("\\\\?\\").unwrap_or(&text).to_owned()
 }
 
+/// Visible index to show after `removed` disappears from `images`, already shifted for the removal.
+fn successor_after_removal(visible: &[usize], removed: usize) -> Option<usize> {
+    visible
+        .iter()
+        .copied()
+        .find(|&i| i > removed)
+        .map(|i| i - 1)
+        .or_else(|| visible.iter().rev().copied().find(|&i| i < removed))
+}
+
 impl Focusable for PixoraApp {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus.clone()
@@ -473,13 +492,15 @@ impl Render for PixoraApp {
             .on_action(cx.listener(Self::on_rate3))
             .on_action(cx.listener(Self::on_rate4))
             .on_action(cx.listener(Self::on_rate5))
+            .on_action(cx.listener(Self::on_refresh))
+            .on_action(cx.listener(Self::on_move_to_recycle_bin))
             .child(content)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::display_path;
+    use super::{display_path, successor_after_removal};
     use std::path::Path;
 
     #[test]
@@ -492,5 +513,12 @@ mod tests {
             display_path(Path::new(r"\\?\UNC\server\share\photos")),
             r"\\server\share\photos"
         );
+    }
+
+    #[test]
+    fn successor_after_removal_prefers_next_then_previous() {
+        assert_eq!(successor_after_removal(&[0, 2, 5], 2), Some(4));
+        assert_eq!(successor_after_removal(&[0, 2, 5], 5), Some(2));
+        assert_eq!(successor_after_removal(&[3], 3), None);
     }
 }

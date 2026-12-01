@@ -1,22 +1,27 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::{Disableable, Icon, Selectable};
+use gpui_kit::component::{Disableable, Icon};
 use gpui_kit::{
-    Context, Div, InteractiveElement, MouseButton, ParentElement, Styled, Window, div, img, px,
-    rgb, rgba, uniform_list,
+    Anchor, ClickEvent, ClipboardItem, Context, Div, Entity, InteractiveElement, MouseButton,
+    ParentElement, SharedString, Styled, Window, div, img, px, rgb, rgba, uniform_list,
 };
 
 use super::app::{
     BAR_TINT, DarkButtonExt, Filter, PixoraApp, SURFACE_TINT, ThumbState, display_path,
 };
-use super::marks::Flag;
-use super::scan::move_files;
+use super::marks::{Flag, Mark};
+use super::scan::{SortKey, is_editable, move_files};
+use crate::Refresh;
 
-const TILE: f32 = 208.0;
-const THUMB_SIZE: f32 = 192.0;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ThumbSize {
+    Small,
+    Medium,
+}
 
 impl PixoraApp {
     pub(crate) fn render_gallery(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -85,35 +90,128 @@ impl PixoraApp {
                 .child(folder_label),
         );
 
-        for (filter, name, count) in [
+        let view = cx.entity();
+        let focus = self.focus.clone();
+        let filters = [
             (Filter::All, "All", self.images.len()),
             (Filter::Picked, "Picked", picked),
             (Filter::Rejected, "Rejected", rejected),
             (Filter::Unflagged, "Unflagged", unflagged),
-        ] {
-            toolbar = toolbar.child(
-                Button::new(format!("filter-{name}"))
-                    .label(format!("{name} {count}"))
-                    .ghost()
-                    .on_dark(cx)
-                    .selected(self.filter == filter)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.filter = filter;
-                        this.recompute_visible();
-                        cx.notify();
-                    })),
-            );
-        }
+        ];
+        let active = filter_index(&filters, self.filter);
+        let filter_view = view.clone();
         toolbar = toolbar.child(
-            Button::new("move-rejected")
-                .icon(IconName::Ban)
-                .label("Move rejected")
+            Button::new("filter")
+                .icon(IconName::ListFilter)
+                .label(format!("{} {}", filters[active].1, filters[active].2))
                 .ghost()
                 .on_dark(cx)
-                .disabled(rejected == 0)
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.prompt_move_rejected(window, cx);
-                })),
+                .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, _| {
+                    filters.iter().fold(menu, |menu, &(filter, name, count)| {
+                        menu.item(
+                            app_item(
+                                format!("{name} {count}"),
+                                &filter_view,
+                                window,
+                                move |this, _, cx| {
+                                    this.filter = filter;
+                                    this.recompute_visible();
+                                    cx.notify();
+                                },
+                            )
+                            .checked(filters[active].0 == filter),
+                        )
+                    })
+                }),
+        );
+
+        let (sort_key, sort_descending) = (self.sort_key, self.sort_descending);
+        let sort_view = view.clone();
+        toolbar = toolbar.child(
+            Button::new("sort")
+                .icon(IconName::ArrowDownUp)
+                .label(sort_key.label())
+                .ghost()
+                .on_dark(cx)
+                .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, _| {
+                    let menu = [SortKey::Name, SortKey::Modified, SortKey::Size]
+                        .into_iter()
+                        .fold(menu, |menu, key| {
+                            menu.item(
+                                app_item(key.label(), &sort_view, window, move |this, _, cx| {
+                                    this.set_sort(key, this.sort_descending, cx);
+                                })
+                                .checked(sort_key == key),
+                            )
+                        })
+                        .separator();
+                    [("Ascending", false), ("Descending", true)]
+                        .into_iter()
+                        .fold(menu, |menu, (label, descending)| {
+                            menu.item(
+                                app_item(label, &sort_view, window, move |this, _, cx| {
+                                    this.set_sort(this.sort_key, descending, cx);
+                                })
+                                .checked(sort_descending == descending),
+                            )
+                        })
+                }),
+        );
+
+        let thumb_size = self.thumb_size;
+        let folder_text = self.folder.as_deref().map(display_path);
+        toolbar = toolbar.child(
+            Button::new("gallery-more")
+                .icon(IconName::Ellipsis)
+                .tooltip("More")
+                .ghost()
+                .on_dark(cx)
+                .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, _| {
+                    let open_folder = folder_text.clone();
+                    menu.action_context(focus.clone())
+                        .label("Thumbnail size")
+                        .item(
+                            app_item("Small", &view, window, |this, _, cx| {
+                                this.thumb_size = ThumbSize::Small;
+                                cx.notify();
+                            })
+                            .checked(thumb_size == ThumbSize::Small),
+                        )
+                        .item(
+                            app_item("Medium", &view, window, |this, _, cx| {
+                                this.thumb_size = ThumbSize::Medium;
+                                cx.notify();
+                            })
+                            .checked(thumb_size == ThumbSize::Medium),
+                        )
+                        .separator()
+                        .menu("Refresh", Box::new(Refresh))
+                        .item(
+                            PopupMenuItem::new("Open in File Explorer")
+                                .disabled(folder_text.is_none())
+                                .on_click(move |_, _, cx| {
+                                    if let Some(folder) = &open_folder {
+                                        cx.open_with_system(Path::new(folder));
+                                    }
+                                }),
+                        )
+                        .item(
+                            app_item(
+                                format!("Move {rejected} rejected to _rejected…"),
+                                &view,
+                                window,
+                                |this, window, cx| this.prompt_move_rejected(window, cx),
+                            )
+                            .disabled(rejected == 0),
+                        )
+                        .separator()
+                        .item(
+                            PopupMenuItem::new("Set as default photo viewer…")
+                                .on_click(|_, _, cx| cx.open_url("ms-settings:defaultapps")),
+                        )
+                        .link("Pixora on GitHub", "https://github.com/Galaxy-VN/Pixora")
+                        .label(format!("Pixora {}", env!("CARGO_PKG_VERSION")))
+                }),
         );
 
         let item_count = self.subdirs.len() + self.visible.len();
@@ -144,14 +242,16 @@ impl PixoraApp {
                 );
         }
 
-        let cols = (f32::from(window.viewport_size().width) / TILE) as usize;
+        let tile_px = self.thumb_size.tile();
+        let thumb_px = self.thumb_size.thumb();
+        let cols = (f32::from(window.viewport_size().width) / tile_px) as usize;
         let cols = cols.max(1);
         let rows = item_count.div_ceil(cols);
         let grid = uniform_list(
             "grid",
             rows,
             cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                this.render_grid_rows(range, cols, cx)
+                this.render_grid_rows(range, cols, tile_px, thumb_px, cx)
             }),
         );
         div()
@@ -240,6 +340,8 @@ impl PixoraApp {
         &mut self,
         range: std::ops::Range<usize>,
         cols: usize,
+        tile_px: f32,
+        thumb_px: f32,
         cx: &mut Context<Self>,
     ) -> Vec<Div> {
         let item_count = self.subdirs.len() + self.visible.len();
@@ -258,10 +360,13 @@ impl PixoraApp {
                         .unwrap_or_default()
                         .to_string_lossy()
                         .into_owned();
+                    let menu_view = cx.entity();
+                    let menu_path = path.clone();
                     row = row.child(
                         div()
-                            .w(px(TILE))
-                            .h(px(TILE))
+                            .id(SharedString::from(format!("dir:{}", path.display())))
+                            .w(px(tile_px))
+                            .h(px(tile_px))
                             .flex()
                             .flex_col()
                             .items_center()
@@ -280,11 +385,21 @@ impl PixoraApp {
                             .child(Icon::new(IconName::Folder).size(px(48.0)))
                             .child(
                                 div()
-                                    .max_w(px(180.0))
+                                    .max_w(px(thumb_px - 12.0))
                                     .text_size(px(13.0))
                                     .truncate()
                                     .child(name),
-                            ),
+                            )
+                            .context_menu(move |menu, window, _| {
+                                let menu = menu.item(path_item(
+                                    "Open",
+                                    &menu_view,
+                                    window,
+                                    &menu_path,
+                                    |this, p, _, cx| this.open_folder(p.to_path_buf(), None, cx),
+                                ));
+                                path_items(menu, &menu_path)
+                            }),
                     );
                 } else {
                     let image_index = self.visible[item_index - self.subdirs.len()];
@@ -298,8 +413,8 @@ impl PixoraApp {
                         .to_string_lossy()
                         .into_owned();
                     let mut thumb = div()
-                        .w(px(THUMB_SIZE))
-                        .h(px(THUMB_SIZE))
+                        .w(px(thumb_px))
+                        .h(px(thumb_px))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -318,7 +433,7 @@ impl PixoraApp {
                                 .child("!")
                                 .child(
                                     div()
-                                        .max_w(px(160.0))
+                                        .max_w(px(thumb_px - 32.0))
                                         .text_size(px(12.0))
                                         .truncate()
                                         .child(name.clone()),
@@ -349,8 +464,9 @@ impl PixoraApp {
                     }
 
                     let mut tile = div()
-                        .w(px(TILE))
-                        .h(px(TILE))
+                        .id(SharedString::from(format!("img:{}", path.display())))
+                        .w(px(tile_px))
+                        .h(px(tile_px))
                         .p(px(8.0))
                         .rounded(px(8.0))
                         .bg(rgba(BAR_TINT))
@@ -364,8 +480,8 @@ impl PixoraApp {
                         .child(
                             div()
                                 .relative()
-                                .w(px(THUMB_SIZE))
-                                .h(px(THUMB_SIZE))
+                                .w(px(thumb_px))
+                                .h(px(thumb_px))
                                 .child(thumb)
                                 .child(badges),
                         );

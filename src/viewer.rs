@@ -4,19 +4,16 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{Disableable, Selectable};
 use gpui_kit::{
-    AppContext, Bounds, Context, Div, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    Pixels, Size, Styled, StyledImage, Window, div, image_cache, img, point, px, relative, rgb,
-    rgba, size,
 };
-
 use super::app::{BAR_TINT, DarkButtonExt, PixoraApp, SURFACE_TINT, Screen};
+use super::gallery::path_items;
 use super::marks::Flag;
 use super::scan::is_editable;
 use super::scan::is_gif;
 use super::thumbs::decode_gif;
 use crate::{
-    Back, Edit, Next, Pick, Prev, Rate0, Rate1, Rate2, Rate3, Rate4, Rate5, Reject,
-    ToggleFullscreen, ToggleInfo, Unflag, ZoomFit, ZoomIn, ZoomOut,
+    Back, Edit, MoveToRecycleBin, Next, Pick, Prev, Rate0, Rate1, Rate2, Rate3, Rate4, Rate5,
+    Refresh, Reject, ToggleFullscreen, ToggleInfo, Unflag, ZoomFit, ZoomIn, ZoomOut,
 };
 
 impl PixoraApp {
@@ -140,6 +137,24 @@ impl PixoraApp {
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.on_toggle_fullscreen(&ToggleFullscreen, window, cx);
                     })),
+            );
+            let focus = self.focus.clone();
+            let menu_path = path.clone();
+            toolbar = toolbar.child(
+                Button::new("viewer-more")
+                    .icon(IconName::Ellipsis)
+                    .tooltip("More")
+                    .ghost()
+                    .on_dark(cx)
+                    .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                        let mut menu = menu.action_context(focus.clone());
+                        if let Some(path) = &menu_path {
+                            menu = path_items(menu, path).separator();
+                        }
+                        menu.menu("Refresh", Box::new(Refresh))
+                            .separator()
+                            .menu("Move to Recycle Bin…", Box::new(MoveToRecycleBin))
+                    }),
             );
             root = root.child(toolbar);
         }
@@ -441,18 +456,22 @@ impl PixoraApp {
             self.fullscreen = false;
             window.toggle_fullscreen();
         } else {
-            self.screen = Screen::Gallery;
-            self.reset_view();
-            self.release_animation();
-            if let Some(folder) = &self.folder {
-                self.title = format!(
-                    "Pixora — {}",
-                    folder.file_name().unwrap_or_default().to_string_lossy()
-                );
-            }
-            window.focus(&self.focus, cx);
+            self.show_gallery(window, cx);
         }
         cx.notify();
+    }
+
+    pub(super) fn show_gallery(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.screen = Screen::Gallery;
+        self.reset_view();
+        self.release_animation();
+        if let Some(folder) = &self.folder {
+            self.title = format!(
+                "Pixora — {}",
+                folder.file_name().unwrap_or_default().to_string_lossy()
+            );
+        }
+        window.focus(&self.focus, cx);
     }
 
     pub(super) fn on_toggle_fullscreen(
@@ -569,15 +588,7 @@ impl PixoraApp {
         let Some(path) = self.current_path() else {
             return;
         };
-        let mut mark = self.marks.get(&path);
-        mark.stars = stars.min(5);
-        if let Err(error) = self.marks.set(&path, mark) {
-            self.notify(gpui_kit::component::notification::Notification::error(
-                format!("Could not save rating: {error}"),
-            ));
-        }
-        self.recompute_visible();
-        cx.notify();
+        self.update_mark(&path, |m| m.stars = stars.min(5), cx);
     }
 
     fn set_flag(
@@ -590,21 +601,13 @@ impl PixoraApp {
         let Some(path) = self.current_path() else {
             return;
         };
-        let mut mark = self.marks.get(&path);
-        mark.flag = flag;
-        if let Err(error) = self.marks.set(&path, mark) {
-            self.notify(gpui_kit::component::notification::Notification::error(
-                format!("Could not save rating: {error}"),
-            ));
-        }
+        self.update_mark(&path, |m| m.flag = flag, cx);
         if advance
             && flag != Flag::None
             && let Some(window) = window
         {
             self.navigate(true, window, cx);
         }
-        self.recompute_visible();
-        cx.notify();
     }
 
     fn toggle_flag(&mut self, flag: Flag, window: &mut Window, cx: &mut Context<Self>) {
