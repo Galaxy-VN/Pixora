@@ -6,8 +6,8 @@ use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_kit::component::{WindowExt, notification::Notification};
 use gpui_kit::{
     App, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    ParentElement, Pixels, Point, PromptLevel, Render, RenderImage, RetainAllImageCache, Styled,
-    Task, Window, div, point, px, rgb,
+    ParentElement, Pixels, Point, PromptLevel, Render, RenderImage, RetainAllImageCache,
+    SharedString, Styled, Task, Window, div, point, px, rgb,
 };
 
 use crate::conversion::{Target, convert};
@@ -18,6 +18,8 @@ use crate::marks::{Flag, Mark, Marks, store_path};
 use crate::scan::{SortKey, is_image, recycle_file, scan_folder, sort_images};
 use crate::thumbs::{decode_thumbnail, read_dimensions};
 use crate::{MoveToRecycleBin, Refresh};
+
+struct ConvertToast;
 
 /// Dark tints over the Acrylic-blurred window: low enough that what is behind shows through,
 /// high enough that text and photos stay readable.
@@ -474,10 +476,13 @@ impl PixoraApp {
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        self.notify(Notification::info(format!(
-            "Converting \"{name}\" to {}…",
-            target.label()
-        )));
+        // One toast per conversion: "Converting…" is replaced in place by the result.
+        let toast = SharedString::from(format!("convert:{}:{target:?}:{scale}", path.display()));
+        self.notify(
+            Notification::info(format!("Converting \"{name}\" to {}…", target.label()))
+                .id1::<ConvertToast>(toast.clone())
+                .autohide(false),
+        );
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -490,15 +495,20 @@ impl PixoraApp {
                             this.images.push(out.clone());
                             this.set_sort(this.sort_key, this.sort_descending, cx);
                         }
-                        this.notify(Notification::success(format!(
-                            "Saved \"{}\"",
-                            out.file_name().unwrap_or_default().to_string_lossy()
-                        )));
+                        this.notify(
+                            Notification::success(format!(
+                                "Saved \"{}\"",
+                                out.file_name().unwrap_or_default().to_string_lossy()
+                            ))
+                            .id1::<ConvertToast>(toast),
+                        );
                     }
-                    Err(error) => this.notify(Notification::error(format!(
-                        "Could not convert \"{name}\": {error:#}"
-                    ))),
+                    Err(error) => this.notify(
+                        Notification::error(format!("Could not convert \"{name}\": {error:#}"))
+                            .id1::<ConvertToast>(toast),
+                    ),
                 }
+
                 cx.notify();
             })
             .ok();

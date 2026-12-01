@@ -3,6 +3,9 @@ name = "pixora"
 version = "0.2.0"
 edition = "2024"
 
+[patch.crates-io]
+gpui-component = { path = "vendor/gpui-component" }
+
 
 [dependencies]
 webp = { version = "0.3", default-features = false }

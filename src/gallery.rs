@@ -99,23 +99,27 @@ pub(super) fn convert_submenu(
 ) -> PopupMenu {
     let view = view.clone();
     let path = path.to_path_buf();
-    menu.submenu("Convert to", window, cx, move |sub, window, _| {
-        // Flat on purpose: a third menu level opens over its parent instead of beside it.
+    menu.submenu("Convert to", window, cx, move |sub, window, cx| {
         let sub = [Target::Png, Target::Jpg, Target::Webp]
             .into_iter()
             .fold(sub, |sub, target| {
-                SCALES.into_iter().fold(sub, |sub, scale| {
-                    let label = if scale == 100 {
-                        target.label().to_owned()
-                    } else {
-                        format!("{} {scale}%", target.label())
-                    };
-                    sub.item(
-                        path_item(label, &view, window, &path, move |this, p, _, cx| {
-                            this.start_conversion(p.to_path_buf(), target, scale, cx)
-                        })
-                        .disabled(is_noop(&path, target, scale)),
-                    )
+                let view = view.clone();
+                let path = path.clone();
+                sub.submenu(target.label(), window, cx, move |scales, window, _| {
+                    SCALES.into_iter().fold(scales, |scales, scale| {
+                        scales.item(
+                            path_item(
+                                format!("{scale}%"),
+                                &view,
+                                window,
+                                &path,
+                                move |this, p, _, cx| {
+                                    this.start_conversion(p.to_path_buf(), target, scale, cx)
+                                },
+                            )
+                            .disabled(is_noop(&path, target, scale)),
+                        )
+                    })
                 })
             })
             .separator();
@@ -357,10 +361,12 @@ impl PixoraApp {
                 );
         }
 
-        let tile_px = self.thumb_size.tile();
-        let thumb_px = self.thumb_size.thumb();
-        let cols = (f32::from(window.viewport_size().width) / tile_px) as usize;
-        let cols = cols.max(1);
+        // Rows pad 10px per side and gap 8px; fit whole columns, then stretch tiles to fill the width.
+        let (pad, gap) = (20.0, 8.0);
+        let avail = (f32::from(window.viewport_size().width) - pad).max(1.0);
+        let cols = (((avail + gap) / (self.thumb_size.tile() + gap)) as usize).max(1);
+        let tile_px = (avail - gap * (cols - 1) as f32) / cols as f32;
+        let thumb_px = tile_px - (self.thumb_size.tile() - self.thumb_size.thumb());
         let rows = item_count.div_ceil(cols);
         let grid = uniform_list(
             "grid",
