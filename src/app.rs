@@ -10,11 +10,12 @@ use gpui_kit::{
     Task, Window, div, point, px, rgb,
 };
 
+use crate::conversion::{Target, convert};
 use crate::editor::EditSession;
 use crate::gallery::ThumbSize;
 use crate::info::{PhotoInfo, read_info};
 use crate::marks::{Flag, Mark, Marks, store_path};
-use crate::scan::{SortKey, recycle_file, scan_folder, sort_images};
+use crate::scan::{SortKey, is_image, recycle_file, scan_folder, sort_images};
 use crate::thumbs::{decode_thumbnail, read_dimensions};
 use crate::{MoveToRecycleBin, Refresh};
 
@@ -459,6 +460,50 @@ impl PixoraApp {
             .and_then(|path| self.images.iter().position(|p| *p == path))
             .unwrap_or(0);
         cx.notify();
+    }
+
+    pub(super) fn start_conversion(
+        &mut self,
+        path: PathBuf,
+        target: Target,
+        scale: u32,
+        cx: &mut Context<Self>,
+    ) {
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        self.notify(Notification::info(format!(
+            "Converting \"{name}\" to {}…",
+            target.label()
+        )));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { convert(&path, target, scale) })
+                .await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(out) => {
+                        if is_image(&out) && this.folder.as_deref() == out.parent() {
+                            this.images.push(out.clone());
+                            this.set_sort(this.sort_key, this.sort_descending, cx);
+                        }
+                        this.notify(Notification::success(format!(
+                            "Saved \"{}\"",
+                            out.file_name().unwrap_or_default().to_string_lossy()
+                        )));
+                    }
+                    Err(error) => this.notify(Notification::error(format!(
+                        "Could not convert \"{name}\": {error:#}"
+                    ))),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Drops `path` from the in-memory list after it left the folder.

@@ -16,6 +16,7 @@ use super::app::{
 use super::marks::{Flag, Mark};
 use super::scan::{SortKey, is_editable, move_files};
 use crate::Refresh;
+use crate::conversion::{SCALES, Target, is_noop};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ThumbSize {
@@ -86,6 +87,59 @@ pub(super) fn path_items(menu: PopupMenu, path: &Path) -> PopupMenu {
     .item(PopupMenuItem::new("Copy path").on_click(move |_, _, cx| {
         cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
     }))
+}
+
+/// "Convert to ▸": PNG/JPG/WebP with scale choices, then GIF, GIF (low quality), ICO, PDF.
+pub(super) fn convert_submenu(
+    menu: PopupMenu,
+    view: &Entity<PixoraApp>,
+    path: &Path,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let view = view.clone();
+    let path = path.to_path_buf();
+    menu.submenu("Convert to", window, cx, move |sub, window, cx| {
+        let sub = [Target::Png, Target::Jpg, Target::Webp]
+            .into_iter()
+            .fold(sub, |sub, target| {
+                let view = view.clone();
+                let path = path.clone();
+                sub.submenu(target.label(), window, cx, move |scales, window, _| {
+                    SCALES.into_iter().fold(scales, |scales, scale| {
+                        scales.item(
+                            path_item(
+                                format!("{scale}%"),
+                                &view,
+                                window,
+                                &path,
+                                move |this, p, _, cx| {
+                                    this.start_conversion(p.to_path_buf(), target, scale, cx)
+                                },
+                            )
+                            .disabled(is_noop(&path, target, scale)),
+                        )
+                    })
+                })
+            })
+            .separator();
+        [Target::Gif, Target::GifLow, Target::Ico, Target::Pdf]
+            .into_iter()
+            .fold(sub, |sub, target| {
+                sub.item(
+                    path_item(
+                        target.label(),
+                        &view,
+                        window,
+                        &path,
+                        move |this, p, _, cx| {
+                            this.start_conversion(p.to_path_buf(), target, 100, cx)
+                        },
+                    )
+                    .disabled(is_noop(&path, target, 100)),
+                )
+            })
+    })
 }
 
 impl PixoraApp {
@@ -660,6 +714,8 @@ impl PixoraApp {
                                 })
                             })
                             .separator();
+                        let menu =
+                            convert_submenu(menu, &menu_view, &menu_path, window, cx).separator();
                         path_items(menu, &menu_path).separator().item(path_item(
                             "Move to Recycle Bin…",
                             &menu_view,

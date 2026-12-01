@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use super::app::{BAR_TINT, DarkButtonExt, PixoraApp, SURFACE_TINT, Screen};
-use super::gallery::path_items;
+use super::gallery::{convert_submenu, path_items};
 use super::marks::Flag;
 use super::scan::is_editable;
 use super::scan::is_gif;
@@ -143,6 +143,7 @@ impl PixoraApp {
                     })),
             );
             let focus = self.focus.clone();
+            let view = cx.entity();
             let menu_path = path.clone();
             toolbar = toolbar.child(
                 Button::new("viewer-more")
@@ -150,9 +151,10 @@ impl PixoraApp {
                     .tooltip("More")
                     .ghost()
                     .on_dark(cx)
-                    .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                    .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
                         let mut menu = menu.action_context(focus.clone());
                         if let Some(path) = &menu_path {
+                            menu = convert_submenu(menu, &view, path, window, cx).separator();
                             menu = path_items(menu, path).separator();
                         }
                         menu.menu("Refresh", Box::new(Refresh))
