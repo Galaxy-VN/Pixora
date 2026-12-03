@@ -4,11 +4,12 @@ use super::app::{BAR_TINT, DarkButtonExt, PixoraApp, SURFACE_TINT, Screen};
 use super::gallery::{convert_submenu, path_items};
 use super::marks::Flag;
 use super::scan::is_editable;
-use super::scan::is_gif;
-use super::thumbs::decode_gif;
+use super::scan::is_frame_source;
+use super::thumbs::decode_frames;
 use crate::{
-    Back, Edit, MoveToRecycleBin, Next, Pick, Prev, Rate0, Rate1, Rate2, Rate3, Rate4, Rate5,
-    Refresh, Reject, ToggleFullscreen, ToggleInfo, Unflag, ZoomFit, ZoomIn, ZoomOut,
+    Back, Edit, MoveToRecycleBin, Next, NextFrame, Pick, Prev, PrevFrame, Rate0, Rate1, Rate2,
+    Rate3, Rate4, Rate5, Refresh, Reject, ToggleFullscreen, ToggleInfo, TogglePlayback, Unflag,
+    ZoomFit, ZoomIn, ZoomOut,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -176,13 +177,14 @@ impl PixoraApp {
         let mut area = div().flex_1().relative().overflow_hidden();
 
         if let Some(path) = path {
-            let picture = if is_gif(&path) {
+            let picture = if is_frame_source(&path) {
                 self.ensure_animation(&path, cx);
                 match &self.animation {
-                    Some(Ok(animation)) => img(animation.clone())
-                        .size_full()
-                        .id(("viewer-animation", self.current))
-                        .into_any_element(),
+                    Some(Ok(frames)) => {
+                        img(frames.images[self.frame.min(frames.images.len() - 1)].clone())
+                            .size_full()
+                            .into_any_element()
+                    }
                     Some(Err(_)) => "Cannot display this file".into_any_element(),
                     None => div().into_any_element(), // decoding; usually well under a second
                 }
@@ -319,6 +321,50 @@ impl PixoraApp {
                         this.toggle_flag(Flag::Reject, window, cx);
                     })),
             );
+            let n = self.frame_count();
+            if n > 1 {
+                strip = strip
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("frame-prev")
+                            .icon(IconName::StepBack)
+                            .tooltip("Previous frame (,)")
+                            .ghost()
+                            .on_dark(cx)
+                            .on_click(cx.listener(|this, _, _, cx| this.step_frame(false, cx))),
+                    )
+                    .child(
+                        Button::new("play-pause")
+                            .icon(if self.playing {
+                                IconName::Pause
+                            } else {
+                                IconName::Play
+                            })
+                            .tooltip(if self.playing {
+                                "Pause (Space)"
+                            } else {
+                                "Play (Space)"
+                            })
+                            .ghost()
+                            .on_dark(cx)
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_playback(cx))),
+                    )
+                    .child(
+                        Button::new("frame-next")
+                            .icon(IconName::StepForward)
+                            .tooltip("Next frame (.)")
+                            .ghost()
+                            .on_dark(cx)
+                            .on_click(cx.listener(|this, _, _, cx| this.step_frame(true, cx))),
+                    )
+                    .child(
+                        div()
+                            .px(px(8.0))
+                            .text_color(rgb(0xa1a1aa))
+                            .text_size(px(12.0))
+                            .child(format!("{} / {n}", self.frame + 1)),
+                    );
+            }
             root = root.child(strip);
         }
 
@@ -513,13 +559,97 @@ impl PixoraApp {
         self.toggle_info(cx);
     }
 
-    /// Frees the decoded GIF and cancels any decode in flight.
+    /// Frees the decoded frames, stops playback and cancels any decode in flight.
     pub(super) fn release_animation(&mut self) {
         self.animation_task = None;
         self.animation_path = None;
+        self.pause();
+        self.frame = 0;
         if let Some(Ok(old)) = self.animation.take() {
-            self.queue_drop_image(old);
+            for image in old.images {
+                self.queue_drop_image(image);
+            }
         }
+    }
+
+    fn frame_count(&self) -> usize {
+        match &self.animation {
+            Some(Ok(frames)) => frames.images.len(),
+            _ => 0,
+        }
+    }
+
+    fn play(&mut self, cx: &mut Context<Self>) {
+        if self.frame_count() < 2 {
+            return;
+        }
+        self.playing = true;
+        self.playback_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let Ok(Some(delay)) = this.update(cx, |this, _| match &this.animation {
+                    Some(Ok(frames)) => frames.delays.get(this.frame).copied(),
+                    _ => None,
+                }) else {
+                    break;
+                };
+                cx.background_executor().timer(delay).await;
+                let advanced = this.update(cx, |this, cx| {
+                    let n = this.frame_count();
+                    if n > 1 {
+                        this.frame = (this.frame + 1) % n;
+                        cx.notify();
+                    }
+                });
+                if advanced.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn pause(&mut self) {
+        self.playing = false;
+        self.playback_task = None;
+    }
+
+    fn toggle_playback(&mut self, cx: &mut Context<Self>) {
+        if self.playing {
+            self.pause();
+        } else {
+            self.play(cx);
+        }
+        cx.notify();
+    }
+
+    fn step_frame(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let n = self.frame_count();
+        if n < 2 {
+            return;
+        }
+        self.pause();
+        self.frame = if forward {
+            (self.frame + 1) % n
+        } else {
+            (self.frame + n - 1) % n
+        };
+        cx.notify();
+    }
+
+    pub(super) fn on_toggle_playback(
+        &mut self,
+        _: &TogglePlayback,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_playback(cx);
+    }
+
+    pub(super) fn on_next_frame(&mut self, _: &NextFrame, _: &mut Window, cx: &mut Context<Self>) {
+        self.step_frame(true, cx);
+    }
+
+    pub(super) fn on_prev_frame(&mut self, _: &PrevFrame, _: &mut Window, cx: &mut Context<Self>) {
+        self.step_frame(false, cx);
     }
 
     /// Starts decoding `path` once; replacing the task cancels a stale decode.
@@ -533,12 +663,17 @@ impl PixoraApp {
         self.animation_task = Some(cx.spawn(async move |this, cx| {
             let decode_path = task_path.clone();
             let result = cx
-                .background_spawn(async move { decode_gif(&decode_path) })
+                .background_spawn(async move { decode_frames(&decode_path) })
                 .await
                 .map_err(|error| error.to_string());
             this.update(cx, |this, cx| {
                 if this.animation_path.as_deref() == Some(task_path.as_path()) {
+                    this.frame = 0;
+                    let animated = matches!(&result, Ok(frames) if frames.images.len() > 1);
                     this.animation = Some(result);
+                    if animated && !cx.reduce_motion() {
+                        this.play(cx);
+                    }
                     cx.notify();
                 }
             })

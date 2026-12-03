@@ -4,7 +4,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 pub const EXTS: &[&str] = &[
-    "jpg", "jpeg", "png", "gif", "webp", "bmp", "tif", "tiff", "ico", "tga", "qoi",
+    "jpg", "jpeg", "png", "gif", "webp", "avif", "bmp", "tif", "tiff", "ico", "tga", "qoi",
 ];
 
 pub const EDITABLE: &[&str] = &["jpg", "jpeg", "png", "webp", "bmp", "tif", "tiff"];
@@ -30,6 +30,21 @@ pub fn is_editable(path: &Path) -> bool {
 pub fn is_gif(path: &Path) -> bool {
     path.extension()
         .is_some_and(|ext| ext.as_encoded_bytes().eq_ignore_ascii_case(b"gif"))
+}
+
+pub fn is_webp(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.as_encoded_bytes().eq_ignore_ascii_case(b"webp"))
+}
+
+pub fn is_avif(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.as_encoded_bytes().eq_ignore_ascii_case(b"avif"))
+}
+
+/// Formats the viewer decodes itself (animation or AVIF) instead of passing the path to GPUI's `img`.
+pub fn is_frame_source(path: &Path) -> bool {
+    is_gif(path) || is_webp(path) || is_avif(path)
 }
 
 pub fn scan_folder(dir: &Path) -> io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {

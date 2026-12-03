@@ -27,9 +27,7 @@ pub fn read_info(path: &Path) -> Result<PhotoInfo> {
         "Size",
         format!("{:.1} MB", metadata.len() as f64 / 1_000_000.0),
     ));
-    let (width, height) = image::ImageReader::open(path)?
-        .with_guessed_format()?
-        .into_dimensions()?;
+    let (width, height) = crate::thumbs::read_dimensions(path)?;
     rows.push(("Dimensions", format!("{width} × {height}")));
 
     let exif = File::open(path).ok().and_then(|file| {

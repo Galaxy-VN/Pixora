@@ -45,6 +45,9 @@ gpui_kit::actions!(
         Rate5,
         Refresh,
         MoveToRecycleBin,
+        TogglePlayback,
+        NextFrame,
+        PrevFrame,
     ]
 );
 
@@ -108,6 +111,9 @@ fn main() {
             KeyBinding::new("f5", Refresh, Some("Gallery")),
             KeyBinding::new("f5", Refresh, Some("Viewer")),
             KeyBinding::new("delete", MoveToRecycleBin, Some("Viewer")),
+            KeyBinding::new("space", TogglePlayback, Some("Viewer")),
+            KeyBinding::new(".", NextFrame, Some("Viewer")),
+            KeyBinding::new(",", PrevFrame, Some("Viewer")),
         ]);
 
         let options = WindowOptions {

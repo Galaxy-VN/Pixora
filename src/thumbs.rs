@@ -2,12 +2,16 @@ use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
 use gpui_kit::RenderImage;
 use image::codecs::gif::GifDecoder;
+use image::codecs::webp::WebPDecoder;
 use image::metadata::Orientation;
 use image::{AnimationDecoder, Delay, DynamicImage, Frame, ImageDecoder, ImageReader};
+
+use crate::scan::{is_avif, is_gif, is_webp};
 
 pub const THUMB: u32 = 192;
 
@@ -20,6 +24,9 @@ pub fn to_render_image(image: DynamicImage) -> Arc<RenderImage> {
 }
 
 pub fn decode_oriented(path: &Path) -> Result<DynamicImage> {
+    if is_avif(path) {
+        return decode_avif(path);
+    }
     let mut decoder = ImageReader::open(path)?
         .with_guessed_format()?
         .into_decoder()?;
@@ -31,8 +38,69 @@ pub fn decode_oriented(path: &Path) -> Result<DynamicImage> {
     Ok(image)
 }
 
+fn decode_avif(path: &Path) -> Result<DynamicImage> {
+    use avif_decode::Image;
+    use image::{GrayImage, ImageBuffer};
+
+    let data = std::fs::read(path)?;
+    let image = avif_decode::Decoder::from_avif(&data)
+        .and_then(|decoder| decoder.to_image())
+        .map_err(|error| anyhow::anyhow!("AVIF decode failed: {error}"))?;
+    let mismatch = || anyhow::anyhow!("AVIF buffer size mismatch");
+    Ok(match image {
+        Image::Rgb8(img) => {
+            let (buf, w, h) = img.into_contiguous_buf();
+            let raw = buf.iter().flat_map(|p| [p.r, p.g, p.b]).collect();
+            DynamicImage::ImageRgb8(
+                ImageBuffer::from_raw(w as u32, h as u32, raw).ok_or_else(mismatch)?,
+            )
+        }
+        Image::Rgba8(img) => {
+            let (buf, w, h) = img.into_contiguous_buf();
+            let raw = buf.iter().flat_map(|p| [p.r, p.g, p.b, p.a]).collect();
+            DynamicImage::ImageRgba8(
+                ImageBuffer::from_raw(w as u32, h as u32, raw).ok_or_else(mismatch)?,
+            )
+        }
+        Image::Rgb16(img) => {
+            let (buf, w, h) = img.into_contiguous_buf();
+            let raw = buf.iter().flat_map(|p| [p.r, p.g, p.b]).collect();
+            DynamicImage::ImageRgb16(
+                ImageBuffer::from_raw(w as u32, h as u32, raw).ok_or_else(mismatch)?,
+            )
+        }
+        Image::Rgba16(img) => {
+            let (buf, w, h) = img.into_contiguous_buf();
+            let raw = buf.iter().flat_map(|p| [p.r, p.g, p.b, p.a]).collect();
+            DynamicImage::ImageRgba16(
+                ImageBuffer::from_raw(w as u32, h as u32, raw).ok_or_else(mismatch)?,
+            )
+        }
+        Image::Gray8(img) => {
+            let (buf, w, h) = img.into_contiguous_buf();
+            let raw = buf.iter().map(|p| p.value()).collect();
+            DynamicImage::ImageLuma8(
+                GrayImage::from_raw(w as u32, h as u32, raw).ok_or_else(mismatch)?,
+            )
+        }
+        Image::Gray16(img) => {
+            let (buf, w, h) = img.into_contiguous_buf();
+            let raw = buf.iter().map(|p| p.value()).collect();
+            DynamicImage::ImageLuma16(
+                ImageBuffer::from_raw(w as u32, h as u32, raw).ok_or_else(mismatch)?,
+            )
+        }
+    })
+}
+
 /// Size as displayed: EXIF quarter turns swap the axes (GPUI applies the orientation when drawing).
 pub fn read_dimensions(path: &Path) -> Result<(u32, u32)> {
+    if is_avif(path) {
+        let meta = avif_parse::read_avif(&mut BufReader::new(File::open(path)?))
+            .and_then(|avif| avif.primary_item_metadata())
+            .map_err(|error| anyhow::anyhow!("AVIF parse failed: {error:?}"))?;
+        return Ok((meta.max_frame_width.get(), meta.max_frame_height.get()));
+    }
     let mut decoder = ImageReader::open(path)?
         .with_guessed_format()?
         .into_decoder()?;
@@ -69,37 +137,64 @@ pub fn clamp_delay(delay: Delay) -> Delay {
     }
 }
 
-/// All frames of a GIF as one BGRA `RenderImage` (GPUI animates it when the `img` has an id).
-pub fn decode_gif(path: &Path) -> Result<Arc<RenderImage>> {
-    decode_gif_with_budget(path, MAX_ANIMATION_BYTES)
+/// A picture the viewer draws itself: one still frame, or an animation with per-frame delays.
+pub struct Frames {
+    pub images: Vec<Arc<RenderImage>>,
+    pub delays: Vec<Duration>,
 }
 
-fn decode_gif_with_budget(path: &Path, budget: u64) -> Result<Arc<RenderImage>> {
-    let decoder = GifDecoder::new(BufReader::new(File::open(path)?))?;
+pub fn decode_frames(path: &Path) -> Result<Frames> {
+    decode_frames_with_budget(path, MAX_ANIMATION_BYTES)
+}
+
+fn decode_frames_with_budget(path: &Path, budget: u64) -> Result<Frames> {
+    if is_gif(path) {
+        return collect_frames(GifDecoder::new(BufReader::new(File::open(path)?))?, budget);
+    }
+    if is_webp(path) {
+        let decoder = WebPDecoder::new(BufReader::new(File::open(path)?))?;
+        if decoder.has_animation() {
+            return collect_frames(decoder, budget);
+        }
+    }
+    Ok(still(decode_oriented(path)?))
+}
+
+fn still(image: DynamicImage) -> Frames {
+    Frames {
+        images: vec![to_render_image(image)],
+        delays: vec![Duration::ZERO],
+    }
+}
+
+fn collect_frames<'a>(
+    decoder: impl AnimationDecoder<'a> + ImageDecoder,
+    budget: u64,
+) -> Result<Frames> {
     let (width, height) = decoder.dimensions();
     let max_frames = (budget / (u64::from(width) * u64::from(height) * 4).max(1)).max(1);
-    let mut frames = Vec::new();
+    let mut images = Vec::new();
+    let mut delays = Vec::new();
     for frame in decoder.into_frames() {
         let frame = match frame {
             Ok(frame) => frame,
-            // A truncated GIF still plays the frames that decoded.
-            Err(_) if !frames.is_empty() => break,
+            // A truncated file still plays the frames that decoded.
+            Err(_) if !images.is_empty() => break,
             Err(error) => return Err(error.into()),
         };
-        if frames.len() as u64 == max_frames {
+        if images.len() as u64 == max_frames {
             // Over budget: show the first frame still rather than use unbounded RAM.
-            frames.truncate(1);
+            images.truncate(1);
+            delays.truncate(1);
             break;
         }
-        let (left, top, delay) = (frame.left(), frame.top(), clamp_delay(frame.delay()));
-        let mut buffer = frame.into_buffer();
-        for pixel in buffer.as_chunks_mut::<4>().0 {
-            pixel.swap(0, 2);
-        }
-        frames.push(Frame::from_parts(buffer, left, top, delay));
+        delays.push(Duration::from(clamp_delay(frame.delay())));
+        images.push(to_render_image(DynamicImage::ImageRgba8(
+            frame.into_buffer(),
+        )));
     }
-    anyhow::ensure!(!frames.is_empty(), "GIF has no frames");
-    Ok(Arc::new(RenderImage::new(frames)))
+    anyhow::ensure!(!images.is_empty(), "animation has no frames");
+    Ok(Frames { images, delays })
 }
 
 #[cfg(test)]
@@ -109,7 +204,6 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::Duration;
 
     use image::codecs::gif::GifEncoder;
 
@@ -172,17 +266,19 @@ mod tests {
     }
 
     #[test]
-    fn decode_gif_keeps_frames_and_clamps() {
+    fn decode_frames_keeps_gif_frames_and_clamps() {
         let temp = TempDir::new("decode");
         let path = temp.0.join("two.gif");
         write_two_frame_gif(&path);
 
-        let image = decode_gif(&path).expect("decode gif");
-        assert_eq!(image.frame_count(), 2);
-        assert_eq!(Duration::from(image.delay(0)), Duration::from_millis(100));
-        assert_eq!(Duration::from(image.delay(1)), Duration::from_millis(50));
+        let frames = decode_frames(&path).expect("decode gif");
+        assert_eq!(frames.images.len(), 2);
         assert_eq!(
-            image.as_bytes(0).expect("first frame")[..4],
+            frames.delays,
+            [Duration::from_millis(100), Duration::from_millis(50)]
+        );
+        assert_eq!(
+            frames.images[0].as_bytes(0).expect("first frame")[..4],
             [0, 0, 255, 255]
         );
     }
@@ -193,7 +289,45 @@ mod tests {
         let path = temp.0.join("two.gif");
         write_two_frame_gif(&path);
 
-        let image = decode_gif_with_budget(&path, 4 * 4 * 4).expect("decode gif");
-        assert_eq!(image.frame_count(), 1);
+        let frames = decode_frames_with_budget(&path, 4 * 4 * 4).expect("decode gif");
+        assert_eq!(frames.images.len(), 1);
+    }
+
+    fn fixture(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name)
+    }
+
+    #[test]
+    fn decode_frames_plays_animated_webp() {
+        let frames = decode_frames(&fixture("anim.webp")).expect("decode webp");
+        assert_eq!(frames.images.len(), 3);
+        assert!(
+            frames
+                .delays
+                .iter()
+                .all(|d| *d == Duration::from_millis(100))
+        );
+        assert_eq!(frames.images[0].size(0).width.0, 16);
+    }
+
+    #[test]
+    fn avif_decodes_and_reports_dimensions() {
+        let path = fixture("red.avif");
+        assert_eq!(read_dimensions(&path).expect("dimensions"), (64, 32));
+        let image = decode_oriented(&path).expect("decode avif");
+        assert_eq!((image.width(), image.height()), (64, 32));
+        let pixel = image.to_rgb8().get_pixel(32, 16).0;
+        assert!(
+            pixel[0] > 200 && pixel[1] < 60 && pixel[2] < 60,
+            "{pixel:?}"
+        );
+    }
+
+    #[test]
+    fn decode_frames_keeps_still_avif_as_one_frame() {
+        let frames = decode_frames(&fixture("red.avif")).expect("decode avif");
+        assert_eq!(frames.images.len(), 1);
     }
 }

@@ -11,6 +11,10 @@ gpui-component = { path = "vendor/gpui-component" }
 webp = { version = "0.3", default-features = false }
 gpui-kit = "=0.11.0"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp", "tiff", "ico", "tga", "qoi", "rayon"] }
+avif-decode = { version = "3", default-features = false }
+avif-parse = "2.1"
+imgref = "1.12"
+rgb = "0.8"
 kamadak-exif = "0.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

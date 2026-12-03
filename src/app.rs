@@ -16,7 +16,7 @@ use crate::gallery::ThumbSize;
 use crate::info::{PhotoInfo, read_info};
 use crate::marks::{Flag, Mark, Marks, store_path};
 use crate::scan::{SortKey, is_image, recycle_file, scan_folder, sort_images};
-use crate::thumbs::{decode_thumbnail, read_dimensions};
+use crate::thumbs::{Frames, decode_thumbnail, read_dimensions};
 use crate::{MoveToRecycleBin, Refresh};
 
 struct ConvertToast;
@@ -88,8 +88,11 @@ pub struct PixoraApp {
     pub(super) viewer_dimensions: Option<(u32, u32)>,
     viewer_cache_dirty: bool,
     pub(super) animation_path: Option<PathBuf>,
-    pub(super) animation: Option<Result<Arc<RenderImage>, String>>,
+    pub(super) animation: Option<Result<Frames, String>>,
     pub(super) animation_task: Option<Task<()>>,
+    pub(super) frame: usize,
+    pub(super) playing: bool,
+    pub(super) playback_task: Option<Task<()>>,
     pub(super) focus: FocusHandle,
     pub(super) fullscreen: bool,
     pub(super) show_info: bool,
@@ -130,6 +133,9 @@ impl PixoraApp {
             animation_path: None,
             animation: None,
             animation_task: None,
+            frame: 0,
+            playing: false,
+            playback_task: None,
             viewer_dimensions: None,
             editor_generation: 0,
             focus: cx.focus_handle(),
@@ -669,6 +675,9 @@ impl Render for PixoraApp {
             .on_action(cx.listener(Self::on_rate3))
             .on_action(cx.listener(Self::on_rate4))
             .on_action(cx.listener(Self::on_rate5))
+            .on_action(cx.listener(Self::on_toggle_playback))
+            .on_action(cx.listener(Self::on_next_frame))
+            .on_action(cx.listener(Self::on_prev_frame))
             .on_action(cx.listener(Self::on_refresh))
             .on_action(cx.listener(Self::on_move_to_recycle_bin))
             .child(content)
