@@ -39,7 +39,7 @@
 - **Basic editing**: rotate, flip, and crop. Edits are always saved as a new `name_edited.ext` copy, so the original is never touched.
 - **Windows integration**: shows up in *Open with* and *Default apps*, and uses a translucent Acrylic window.
 
-**Supported formats:** JPEG, PNG, GIF (animated), WebP, BMP, TIFF, ICO, TGA, QOI. Editing is available for JPEG, PNG, WebP, BMP, and TIFF. HEIC and camera RAW files are not supported.
+**Supported formats:** JPEG, PNG, GIF (animated), WebP (animated), AVIF (view only), BMP, TIFF, ICO, TGA, QOI. Animations have play/pause (Space) and frame stepping (`,` and `.`). Editing is available for JPEG, PNG, WebP, BMP, and TIFF. HEIC and camera RAW files are not supported.
 
 ## Install
 
