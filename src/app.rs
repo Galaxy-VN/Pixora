@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -10,6 +10,7 @@ use gpui_kit::{
     SharedString, Styled, Task, Window, div, point, px, rgb,
 };
 
+use crate::catalog::{MetaFilter, PhotoMeta, fingerprint, group_duplicates, read_meta};
 use crate::conversion::{Target, convert};
 use crate::editor::EditSession;
 use crate::gallery::ThumbSize;
@@ -19,7 +20,51 @@ use crate::scan::{SortKey, is_image, recycle_file, scan_folder, sort_images};
 use crate::thumbs::{Frames, decode_thumbnail, read_dimensions};
 use crate::{MoveToRecycleBin, Refresh};
 
-struct ConvertToast;
+struct JobToast;
+
+/// File work that runs on one photo or a whole selection.
+#[derive(Clone, Copy)]
+pub(super) enum Job {
+    Convert(Target, u32),
+    StripMetadata,
+}
+
+impl Job {
+    fn run(self, path: &Path) -> anyhow::Result<PathBuf> {
+        match self {
+            Self::Convert(target, scale) => convert(path, target, scale),
+            Self::StripMetadata => crate::metadata::strip_metadata(path),
+        }
+    }
+
+    fn start_text(self, paths: &[PathBuf]) -> String {
+        let name = file_name(&paths[0]);
+        match (self, paths.len()) {
+            (Self::Convert(target, _), 1) => {
+                format!("Converting \"{name}\" to {}…", target.label())
+            }
+            (Self::Convert(target, _), n) => {
+                format!("Converting {n} photos to {}…", target.label())
+            }
+            (Self::StripMetadata, 1) => format!("Removing metadata from \"{name}\"…"),
+            (Self::StripMetadata, n) => format!("Removing metadata from {n} photos…"),
+        }
+    }
+
+    fn failure_text(self, name: &str, error: &str) -> String {
+        match self {
+            Self::Convert(..) => format!("Could not convert \"{name}\": {error}"),
+            Self::StripMetadata => format!("Could not remove metadata from \"{name}\": {error}"),
+        }
+    }
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+}
 
 /// Dark tints over the Acrylic-blurred window: low enough that what is behind shows through,
 /// high enough that text and photos stay readable.
@@ -53,6 +98,7 @@ pub enum Filter {
     Picked,
     Rejected,
     Unflagged,
+    Duplicates,
 }
 
 #[derive(Clone)]
@@ -102,6 +148,17 @@ pub struct PixoraApp {
     pending_notifications: Vec<Notification>,
     pub(super) title: String,
     last_title: String,
+    pub(super) selected: HashSet<PathBuf>,
+    pub(super) select_anchor: Option<PathBuf>,
+    next_job: u64,
+    pub(super) meta: HashMap<PathBuf, PhotoMeta>,
+    pub(super) meta_loading: bool,
+    meta_task: Option<Task<()>>,
+    pub(super) meta_filter: MetaFilter,
+    pub(super) duplicates: Option<Vec<Vec<PathBuf>>>,
+    pub(super) duplicate_group: HashMap<PathBuf, usize>,
+    pub(super) duplicate_progress: Option<(usize, usize)>,
+    duplicate_task: Option<Task<()>>,
 }
 
 impl PixoraApp {
@@ -146,6 +203,17 @@ impl PixoraApp {
             pending_notifications: Vec::new(),
             title: "Pixora".into(),
             last_title: String::new(),
+            selected: HashSet::new(),
+            select_anchor: None,
+            next_job: 0,
+            meta: HashMap::new(),
+            meta_loading: false,
+            meta_task: None,
+            meta_filter: MetaFilter::default(),
+            duplicates: None,
+            duplicate_group: HashMap::new(),
+            duplicate_progress: None,
+            duplicate_task: None,
         };
 
         if let Some(path) = start {
@@ -182,6 +250,20 @@ impl PixoraApp {
             }
         };
 
+        // Refresh and move-rejected reopen the same folder and must keep the user's filters and selection.
+        let same_folder = self.folder.as_deref() == Some(dir.as_path());
+        if !same_folder {
+            self.selected.clear();
+            self.select_anchor = None;
+            self.meta_filter = MetaFilter::default();
+            if self.filter == Filter::Duplicates {
+                self.filter = Filter::All;
+            }
+        }
+        self.duplicates = None;
+        self.duplicate_group.clear();
+        self.duplicate_progress = None;
+        self.duplicate_task = None;
         self.clear_thumbs();
         self.viewer_cache_dirty = true;
         self.release_animation();
@@ -189,6 +271,14 @@ impl PixoraApp {
         self.subdirs = subdirs;
         self.images = images;
         sort_images(&mut self.images, self.sort_key, self.sort_descending);
+        if same_folder {
+            let present: HashSet<&PathBuf> = self.images.iter().collect();
+            self.selected.retain(|path| present.contains(path));
+        }
+        self.start_meta_scan(cx);
+        if self.filter == Filter::Duplicates {
+            self.ensure_duplicates(cx);
+        }
         self.recompute_visible();
 
         let selected = select
@@ -230,18 +320,43 @@ impl PixoraApp {
     }
 
     pub fn recompute_visible(&mut self) {
-        self.visible = self
-            .images
-            .iter()
-            .enumerate()
-            .filter(|(_, path)| match self.filter {
-                Filter::All => true,
-                Filter::Picked => self.marks.get(path).flag == Flag::Pick,
-                Filter::Rejected => self.marks.get(path).flag == Flag::Reject,
-                Filter::Unflagged => self.marks.get(path).flag == Flag::None,
-            })
-            .map(|(index, _)| index)
-            .collect();
+        let keep = |path: &PathBuf| self.meta_filter.matches(path, self.meta.get(path));
+        let visible = if self.filter == Filter::Duplicates {
+            let index: HashMap<&Path, usize> = self
+                .images
+                .iter()
+                .enumerate()
+                .map(|(i, path)| (path.as_path(), i))
+                .collect();
+            let mut visible = Vec::new();
+            for group in self.duplicates.as_deref().unwrap_or_default() {
+                let members: Vec<usize> = group
+                    .iter()
+                    .filter_map(|path| index.get(path.as_path()).copied())
+                    .filter(|&i| keep(&self.images[i]))
+                    .collect();
+                if members.len() >= 2 {
+                    visible.extend(members);
+                }
+            }
+            visible
+        } else {
+            self.images
+                .iter()
+                .enumerate()
+                .filter(|(_, path)| {
+                    keep(path)
+                        && match self.filter {
+                            Filter::All | Filter::Duplicates => true,
+                            Filter::Picked => self.marks.get(path).flag == Flag::Pick,
+                            Filter::Rejected => self.marks.get(path).flag == Flag::Reject,
+                            Filter::Unflagged => self.marks.get(path).flag == Flag::None,
+                        }
+                })
+                .map(|(index, _)| index)
+                .collect()
+        };
+        self.visible = visible;
     }
 
     pub fn choose_folder(&mut self, cx: &mut Context<Self>) {
@@ -470,51 +585,239 @@ impl PixoraApp {
         cx.notify();
     }
 
-    pub(super) fn start_conversion(
-        &mut self,
-        path: PathBuf,
-        target: Target,
-        scale: u32,
-        cx: &mut Context<Self>,
-    ) {
-        let name = path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
-        // One toast per conversion: "Converting…" is replaced in place by the result.
-        let toast = SharedString::from(format!("convert:{}:{target:?}:{scale}", path.display()));
+    /// Selected photos in folder order.
+    pub(super) fn selected_paths(&self) -> Vec<PathBuf> {
+        self.images
+            .iter()
+            .filter(|path| self.selected.contains(*path))
+            .cloned()
+            .collect()
+    }
+
+    /// Applies `edit` to every selected photo's mark; stops at the first save error.
+    pub(super) fn mark_selection(&mut self, edit: impl Fn(&mut Mark), cx: &mut Context<Self>) {
+        for path in self.selected_paths() {
+            let mut mark = self.marks.get(&path);
+            edit(&mut mark);
+            if let Err(error) = self.marks.set(&path, mark) {
+                self.notify(Notification::error(format!(
+                    "Could not save rating: {error}"
+                )));
+                break;
+            }
+        }
+        self.recompute_visible();
+        cx.notify();
+    }
+
+    /// Reading metadata is header-only and cheap, so it runs on every folder open.
+    fn start_meta_scan(&mut self, cx: &mut Context<Self>) {
+        self.meta.clear();
+        self.meta_loading = true;
+        let paths = self.images.clone();
+        self.meta_task = Some(cx.spawn(async move |this, cx| {
+            let meta = cx
+                .background_spawn(async move {
+                    paths
+                        .into_iter()
+                        .map(|p| {
+                            let m = read_meta(&p);
+                            (p, m)
+                        })
+                        .collect::<HashMap<_, _>>()
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.meta = meta;
+                this.meta_loading = false;
+                this.recompute_visible();
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    pub(super) fn ensure_duplicates(&mut self, cx: &mut Context<Self>) {
+        if self.duplicates.is_some() || self.duplicate_task.is_some() {
+            return;
+        }
+        let paths = self.images.clone();
+        let total = paths.len();
+        self.duplicate_progress = Some((0, total));
+        // Four full decodes at once bound memory; each 24 MP photo is about 72 MB.
+        let workers = std::thread::available_parallelism()
+            .map_or(2, |n| n.get())
+            .min(4);
+        // shortcut: fingerprints are recomputed on every rescan, cache by (path, mtime, size) if large folders feel slow
+        self.duplicate_task = Some(cx.spawn(async move |this, cx| {
+            let mut prints = Vec::with_capacity(total);
+            let mut done = 0;
+            for batch in paths.chunks(workers * 8) {
+                let tasks: Vec<_> = batch
+                    .chunks(8)
+                    .map(|chunk| {
+                        let chunk = chunk.to_vec();
+                        cx.background_spawn(async move {
+                            chunk
+                                .into_iter()
+                                .filter_map(|p| fingerprint(&p).ok().map(|f| (p, f)))
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                for task in tasks {
+                    prints.extend(task.await);
+                }
+                done += batch.len();
+                if this
+                    .update(cx, |this, cx| {
+                        this.duplicate_progress = Some((done, total));
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            let groups = cx
+                .background_spawn(async move { group_duplicates(&prints) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.duplicate_group = groups
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(i, g)| g.iter().map(move |p| (p.clone(), i + 1)))
+                    .collect();
+                this.duplicates = Some(groups);
+                this.duplicate_progress = None;
+                this.duplicate_task = None;
+                this.recompute_visible();
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    /// Rejects every duplicate except the best copy of each group (Picked copies are always kept).
+    pub(super) fn reject_duplicates(&mut self, cx: &mut Context<Self>) {
+        let present: HashSet<&PathBuf> = self.images.iter().collect();
+        let groups: Vec<Vec<PathBuf>> = self
+            .duplicates
+            .iter()
+            .flatten()
+            .map(|group| {
+                group
+                    .iter()
+                    .filter(|path| present.contains(path))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .filter(|group| group.len() >= 2)
+            .collect();
+        let mut rejected = 0;
+        'groups: for group in groups {
+            let picked: Vec<&PathBuf> = group
+                .iter()
+                .filter(|path| self.marks.get(path).flag == Flag::Pick)
+                .collect();
+            let keep = if picked.is_empty() {
+                group.iter().take(1).collect()
+            } else {
+                picked
+            };
+            for path in &group {
+                let mut mark = self.marks.get(path);
+                if keep.contains(&path) || mark.flag == Flag::Reject {
+                    continue;
+                }
+                mark.flag = Flag::Reject;
+                if let Err(error) = self.marks.set(path, mark) {
+                    self.notify(Notification::error(format!(
+                        "Could not save rating: {error}"
+                    )));
+                    rejected = 0;
+                    break 'groups;
+                }
+                rejected += 1;
+            }
+        }
+        if rejected > 0 {
+            self.notify(Notification::success(format!(
+                "Rejected {rejected} duplicates. Use “Move rejected to _rejected…” to move them."
+            )));
+        } else if self.duplicates.is_some() {
+            self.notify(Notification::info("No duplicates to reject"));
+        }
+        self.recompute_visible();
+        cx.notify();
+    }
+
+    pub(super) fn start_job(&mut self, paths: Vec<PathBuf>, job: Job, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        let n = paths.len();
+        let start = job.start_text(&paths);
+        // One toast per job: the start text is replaced in place by progress and then the result.
+        let toast = SharedString::from(format!("job:{}", self.next_job));
+        self.next_job += 1;
         self.notify(
-            Notification::info(format!("Converting \"{name}\" to {}…", target.label()))
-                .id1::<ConvertToast>(toast.clone())
+            Notification::info(start.clone())
+                .id1::<JobToast>(toast.clone())
                 .autohide(false),
         );
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_spawn(async move { convert(&path, target, scale) })
-                .await;
-            this.update(cx, |this, cx| {
+            let mut saved: Vec<PathBuf> = Vec::new();
+            let mut failed: Vec<(String, String)> = Vec::new();
+            for (i, path) in paths.into_iter().enumerate() {
+                let name = file_name(&path);
+                let result = cx.background_spawn(async move { job.run(&path) }).await;
                 match result {
-                    Ok(out) => {
-                        if is_image(&out) && this.folder.as_deref() == out.parent() {
-                            this.images.push(out.clone());
-                            this.set_sort(this.sort_key, this.sort_descending, cx);
-                        }
-                        this.notify(
-                            Notification::success(format!(
-                                "Saved \"{}\"",
-                                out.file_name().unwrap_or_default().to_string_lossy()
-                            ))
-                            .id1::<ConvertToast>(toast),
-                        );
-                    }
-                    Err(error) => this.notify(
-                        Notification::error(format!("Could not convert \"{name}\": {error:#}"))
-                            .id1::<ConvertToast>(toast),
-                    ),
+                    Ok(out) => saved.push(out),
+                    Err(error) => failed.push((name, format!("{error:#}"))),
                 }
-
+                if n > 1 {
+                    let text = format!("{start} {}/{n}", i + 1);
+                    let toast = toast.clone();
+                    if this
+                        .update(cx, |this, cx| {
+                            this.notify(
+                                Notification::info(text)
+                                    .id1::<JobToast>(toast)
+                                    .autohide(false),
+                            );
+                            cx.notify();
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+            this.update(cx, |this, cx| {
+                let mut added = false;
+                for out in &saved {
+                    if is_image(out) && this.folder.as_deref() == out.parent() {
+                        this.images.push(out.clone());
+                        added = true;
+                    }
+                }
+                if added {
+                    this.set_sort(this.sort_key, this.sort_descending, cx);
+                }
+                let note = match (n, failed.first()) {
+                    (1, None) => {
+                        Notification::success(format!("Saved \"{}\"", file_name(&saved[0])))
+                    }
+                    (1, Some((name, error))) => Notification::error(job.failure_text(name, error)),
+                    (_, None) => Notification::success(format!("Saved {} photos", saved.len())),
+                    (_, Some((name, error))) => Notification::warning(format!(
+                        "Saved {} of {n} photos. \"{name}\": {error}",
+                        saved.len()
+                    )),
+                };
+                this.notify(note.id1::<JobToast>(toast));
                 cx.notify();
             })
             .ok();
@@ -530,6 +833,10 @@ impl PixoraApp {
         let viewing = matches!(self.screen, Screen::Viewer) && self.current == index;
         let next = successor_after_removal(&self.visible, index);
         self.images.remove(index);
+        self.selected.remove(path);
+        if self.select_anchor.as_deref() == Some(path) {
+            self.select_anchor = None;
+        }
         self.thumb_requests.remove(path);
         self.thumb_order.retain(|p| p != path);
         if let Some(ThumbState::Ready(image)) = self.thumbs.remove(path) {
@@ -550,44 +857,66 @@ impl PixoraApp {
 
     pub(super) fn prompt_recycle(
         &mut self,
-        path: PathBuf,
+        paths: Vec<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let Some(first) = paths.first() else {
+            return;
+        };
+        let title = if paths.len() == 1 {
+            format!("Move \"{}\" to the Recycle Bin?", file_name(first))
+        } else {
+            format!("Move {} photos to the Recycle Bin?", paths.len())
+        };
         let receiver = window.prompt(
             PromptLevel::Warning,
-            &format!("Move \"{name}\" to the Recycle Bin?"),
+            &title,
             Some("You can restore it from the Recycle Bin."),
             &["Move to Recycle Bin", "Cancel"],
             cx,
         );
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(0) = receiver.await {
-                this.update_in(cx, |this, window, cx| this.recycle(path, window, cx))
+                this.update_in(cx, |this, window, cx| this.recycle(paths, window, cx))
                     .ok();
             }
         })
         .detach();
     }
 
-    fn recycle(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let name = path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
-        match recycle_file(Path::new(&display_path(&path))) {
-            Ok(()) => {
-                self.remove_image(&path, window, cx);
-                self.notify(Notification::success(format!(
-                    "Moved \"{name}\" to the Recycle Bin"
-                )));
+    fn recycle(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        let n = paths.len();
+        let Some(first) = paths.first() else {
+            return;
+        };
+        let first_name = file_name(first);
+        let mut moved = 0;
+        let mut first_error: Option<(String, String)> = None;
+        for path in paths {
+            match recycle_file(Path::new(&display_path(&path))) {
+                Ok(()) => {
+                    moved += 1;
+                    self.remove_image(&path, window, cx);
+                }
+                Err(error) => {
+                    first_error.get_or_insert((file_name(&path), error.to_string()));
+                }
             }
-            Err(error) => self.notify(Notification::error(format!(
-                "Could not move \"{name}\" to the Recycle Bin: {error}"
-            ))),
         }
+        let note = match (n, first_error) {
+            (1, None) => {
+                Notification::success(format!("Moved \"{first_name}\" to the Recycle Bin"))
+            }
+            (1, Some((name, error))) => Notification::error(format!(
+                "Could not move \"{name}\" to the Recycle Bin: {error}"
+            )),
+            (_, None) => Notification::success(format!("Moved {moved} photos to the Recycle Bin")),
+            (_, Some((name, error))) => Notification::warning(format!(
+                "Moved {moved} of {n} photos to the Recycle Bin. \"{name}\": {error}"
+            )),
+        };
+        self.notify(note);
         cx.notify();
     }
 
@@ -608,10 +937,16 @@ impl PixoraApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if matches!(self.screen, Screen::Viewer)
-            && let Some(path) = self.current_path()
-        {
-            self.prompt_recycle(path, window, cx);
+        match self.screen {
+            Screen::Viewer => {
+                if let Some(path) = self.current_path() {
+                    self.prompt_recycle(vec![path], window, cx);
+                }
+            }
+            Screen::Gallery if !self.selected.is_empty() => {
+                self.prompt_recycle(self.selected_paths(), window, cx);
+            }
+            _ => {}
         }
     }
 }
@@ -680,6 +1015,8 @@ impl Render for PixoraApp {
             .on_action(cx.listener(Self::on_prev_frame))
             .on_action(cx.listener(Self::on_refresh))
             .on_action(cx.listener(Self::on_move_to_recycle_bin))
+            .on_action(cx.listener(Self::on_select_all))
+            .on_action(cx.listener(Self::on_clear_selection))
             .child(content)
     }
 }

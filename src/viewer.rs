@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use super::app::{BAR_TINT, DarkButtonExt, PixoraApp, SURFACE_TINT, Screen};
-use super::gallery::{convert_submenu, path_items};
+use super::gallery::{convert_submenu, path_items, strip_item};
 use super::marks::Flag;
 use super::scan::is_editable;
 use super::scan::is_frame_source;
@@ -35,16 +35,14 @@ impl PixoraApp {
             .as_ref()
             .map(|path| self.marks.get(path))
             .unwrap_or_default();
-        let position = if self.visible.contains(&self.current) {
-            let index = self
-                .visible
-                .iter()
-                .filter(|index| **index <= self.current)
-                .count();
-            format!("{index} / {}", self.visible.len())
-        } else {
-            "–".into()
-        };
+        let position = self
+            .visible
+            .iter()
+            .position(|i| *i == self.current)
+            .map_or_else(
+                || "–".into(),
+                |p| format!("{} / {}", p + 1, self.visible.len()),
+            );
 
         let mut root = div().size_full().flex().flex_col().bg(rgba(SURFACE_TINT));
 
@@ -155,7 +153,9 @@ impl PixoraApp {
                     .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
                         let mut menu = menu.action_context(focus.clone());
                         if let Some(path) = &menu_path {
-                            menu = convert_submenu(menu, &view, path, window, cx).separator();
+                            let paths = std::slice::from_ref(path);
+                            menu = convert_submenu(menu, &view, paths, window, cx);
+                            menu = menu.item(strip_item(&view, window, paths)).separator();
                             menu = path_items(menu, path).separator();
                         }
                         menu.menu("Refresh", Box::new(Refresh))
@@ -479,19 +479,7 @@ impl PixoraApp {
     }
 
     fn navigate(&mut self, next: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let target = if next {
-            self.visible
-                .iter()
-                .copied()
-                .find(|index| *index > self.current)
-        } else {
-            self.visible
-                .iter()
-                .rev()
-                .copied()
-                .find(|index| *index < self.current)
-        };
-        if let Some(index) = target {
+        if let Some(index) = neighbor(&self.visible, self.current, next) {
             self.set_current(index, window, cx);
         }
     }
@@ -726,6 +714,10 @@ impl PixoraApp {
     }
 
     fn set_stars(&mut self, stars: u8, cx: &mut Context<Self>) {
+        if matches!(self.screen, Screen::Gallery) {
+            self.mark_selection(|m| m.stars = stars.min(5), cx);
+            return;
+        }
         let Some(path) = self.current_path() else {
             return;
         };
@@ -739,6 +731,10 @@ impl PixoraApp {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        if matches!(self.screen, Screen::Gallery) {
+            self.mark_selection(|m| m.flag = flag, cx);
+            return;
+        }
         let Some(path) = self.current_path() else {
             return;
         };
@@ -758,6 +754,15 @@ impl PixoraApp {
             .unwrap_or(Flag::None);
         let next = if current == flag { Flag::None } else { flag };
         self.set_flag(next, next != Flag::None, Some(window), cx);
+    }
+}
+/// Next/previous entry in `visible` order; falls back to file order when `current` is filtered out.
+fn neighbor(visible: &[usize], current: usize, next: bool) -> Option<usize> {
+    match visible.iter().position(|&i| i == current) {
+        Some(pos) if next => visible.get(pos + 1).copied(),
+        Some(pos) => pos.checked_sub(1).map(|p| visible[p]),
+        None if next => visible.iter().copied().find(|&i| i > current),
+        None => visible.iter().rev().copied().find(|&i| i < current),
     }
 }
 
@@ -799,6 +804,14 @@ fn image_bounds(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn neighbor_follows_visible_order() {
+        assert_eq!(neighbor(&[5, 2, 9], 2, true), Some(9));
+        assert_eq!(neighbor(&[5, 2, 9], 2, false), Some(5));
+        assert_eq!(neighbor(&[5, 2, 9], 9, true), None);
+        assert_eq!(neighbor(&[1, 4], 3, true), Some(4));
+    }
 
     #[test]
     fn fit_does_not_upscale_small_images() {

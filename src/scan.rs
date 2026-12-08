@@ -1,4 +1,4 @@
-use std::fs;
+use std::fs::{self, File};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -139,6 +139,22 @@ pub fn unique_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
         }
     }
     unreachable!("an unused numeric suffix always exists")
+}
+
+/// Creates a new file named like `unique_path`, retrying if another process takes the name first.
+pub fn create_unique(dir: &Path, stem: &str, ext: &str) -> io::Result<(PathBuf, File)> {
+    loop {
+        let candidate = unique_path(dir, stem, ext);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((candidate, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 pub fn move_files(files: &[PathBuf], dest_dir: &Path) -> Vec<(PathBuf, io::Result<PathBuf>)> {

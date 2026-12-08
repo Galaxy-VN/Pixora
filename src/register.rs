@@ -1,9 +1,12 @@
 use std::io;
+use std::path::PathBuf;
 
 use anyhow::Result;
 use winreg::RegKey;
 use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_WRITE};
 
+use crate::conversion::{Target, is_noop};
+use crate::metadata::can_strip;
 use crate::scan::EXTS;
 
 /// Per-user registration writes HKCU; `system` (all users, needs admin) writes HKLM.
@@ -31,6 +34,7 @@ pub fn register(system: bool) -> Result<()> {
         let (progids, _) = classes.create_subkey(format!(".{extension}\\OpenWithProgids"))?;
         progids.set_value("Pixora.Image", &"")?;
     }
+    register_shell_menu(&classes, &executable)?;
 
     let (pixora, _) = root(system).create_subkey("Software\\Pixora")?;
     let (capabilities, _) = pixora.create_subkey("Capabilities")?;
@@ -68,6 +72,11 @@ pub fn unregister(system: bool) -> Result<()> {
             }
         }
     }
+    for extension in EXTS {
+        ignore_not_found(hive.delete_subkey_all(format!(
+            "Software\\Classes\\SystemFileAssociations\\.{extension}\\shell\\Pixora"
+        )))?;
+    }
 
     notify_shell();
     Ok(())
@@ -96,4 +105,50 @@ fn notify_shell() {
             std::ptr::null(),
         );
     }
+}
+
+/// Explorer "Pixora ▸" entries; subkey names sort into menu order.
+const SHELL_CONVERT: [(&str, Target); 6] = [
+    ("1png", Target::Png),
+    ("2jpg", Target::Jpg),
+    ("3webp", Target::Webp),
+    ("4gif", Target::Gif),
+    ("5ico", Target::Ico),
+    ("6pdf", Target::Pdf),
+];
+
+/// Registers a cascading "Pixora" verb on every supported extension. `SystemFileAssociations`
+/// applies whichever app is the default for the type, like 7-Zip's menu.
+fn register_shell_menu(classes: &RegKey, executable: &str) -> Result<()> {
+    for extension in EXTS {
+        let base = format!("SystemFileAssociations\\.{extension}\\shell\\Pixora");
+        let (verb, _) = classes.create_subkey(&base)?;
+        verb.set_value("MUIVerb", &"Pixora")?;
+        verb.set_value("Icon", &format!("{executable},0"))?;
+        // An empty SubCommands makes Explorer read the nested `shell` key as a cascade.
+        verb.set_value("SubCommands", &"")?;
+
+        let sample = PathBuf::from(format!("x.{extension}"));
+        for (key, target) in SHELL_CONVERT {
+            if is_noop(&sample, target, 100) {
+                continue;
+            }
+            let (item, _) = classes.create_subkey(format!("{base}\\shell\\{key}"))?;
+            item.set_value("MUIVerb", &format!("Convert to {}", target.label()))?;
+            let (command, _) = item.create_subkey("command")?;
+            command.set_value(
+                "",
+                &format!("\"{executable}\" --convert {} \"%1\"", target.ext()),
+            )?;
+        }
+        if can_strip(&sample) {
+            let (item, _) = classes.create_subkey(format!("{base}\\shell\\7strip"))?;
+            item.set_value("MUIVerb", &"Remove metadata")?;
+            // ECF_SEPARATORBEFORE
+            item.set_value("CommandFlags", &0x20u32)?;
+            let (command, _) = item.create_subkey("command")?;
+            command.set_value("", &format!("\"{executable}\" --strip-metadata \"%1\""))?;
+        }
+    }
+    Ok(())
 }

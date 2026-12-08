@@ -6,17 +6,20 @@ use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMe
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{Disableable, Icon};
 use gpui_kit::{
-    Anchor, ClickEvent, ClipboardItem, Context, Div, Entity, InteractiveElement, MouseButton,
-    ParentElement, SharedString, Styled, Window, div, img, px, rgb, rgba, uniform_list,
+    Anchor, ClickEvent, ClipboardItem, Context, Div, Entity, InteractiveElement, Modifiers,
+    MouseButton, MouseDownEvent, ParentElement, SharedString, Styled, Window, div, img, px, rgb,
+    rgba, uniform_list,
 };
 
 use super::app::{
-    BAR_TINT, DarkButtonExt, Filter, PixoraApp, SURFACE_TINT, ThumbState, display_path,
+    BAR_TINT, DarkButtonExt, Filter, Job, PixoraApp, SURFACE_TINT, ThumbState, display_path,
 };
 use super::marks::{Flag, Mark};
 use super::scan::{SortKey, is_editable, move_files};
-use crate::Refresh;
+use crate::catalog::{Criterion, MetaFilter, criterion_values};
 use crate::conversion::{SCALES, Target, is_noop};
+use crate::metadata::can_strip;
+use crate::{ClearSelection, Refresh, SelectAll};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ThumbSize {
@@ -89,56 +92,173 @@ pub(super) fn path_items(menu: PopupMenu, path: &Path) -> PopupMenu {
     }))
 }
 
-/// "Convert to ▸": PNG/JPG/WebP with scale choices, then GIF, GIF (low quality), ICO, PDF.
+fn stars_label(stars: u8) -> String {
+    match stars {
+        0 => "No rating".to_owned(),
+        1 => "1 star".to_owned(),
+        n => format!("{n} stars"),
+    }
+}
+
+/// "Convert to" entries for every path: PNG/JPG/WebP with scale choices, then GIF, GIF (low quality), ICO, PDF.
+/// An entry is disabled when it would be a no-op for every path.
+pub(super) fn convert_items(
+    menu: PopupMenu,
+    view: &Entity<PixoraApp>,
+    paths: &[PathBuf],
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let paths = paths.to_vec();
+    let menu = [Target::Png, Target::Jpg, Target::Webp]
+        .into_iter()
+        .fold(menu, |menu, target| {
+            let view = view.clone();
+            let paths = paths.clone();
+            menu.submenu(target.label(), window, cx, move |scales, window, _| {
+                SCALES.into_iter().fold(scales, |scales, scale| {
+                    let batch = paths.clone();
+                    scales.item(
+                        app_item(format!("{scale}%"), &view, window, move |this, _, cx| {
+                            this.start_job(batch.clone(), Job::Convert(target, scale), cx)
+                        })
+                        .disabled(paths.iter().all(|p| is_noop(p, target, scale))),
+                    )
+                })
+            })
+        })
+        .separator();
+    [Target::Gif, Target::GifLow, Target::Ico, Target::Pdf]
+        .into_iter()
+        .fold(menu, |menu, target| {
+            let batch = paths.clone();
+            menu.item(
+                app_item(target.label(), view, window, move |this, _, cx| {
+                    this.start_job(batch.clone(), Job::Convert(target, 100), cx)
+                })
+                .disabled(paths.iter().all(|p| is_noop(p, target, 100))),
+            )
+        })
+}
+
+/// "Convert to ▸" submenu for one or many photos.
 pub(super) fn convert_submenu(
     menu: PopupMenu,
     view: &Entity<PixoraApp>,
-    path: &Path,
+    paths: &[PathBuf],
     window: &mut Window,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
     let view = view.clone();
-    let path = path.to_path_buf();
+    let paths = paths.to_vec();
     menu.submenu("Convert to", window, cx, move |sub, window, cx| {
-        let sub = [Target::Png, Target::Jpg, Target::Webp]
-            .into_iter()
-            .fold(sub, |sub, target| {
-                let view = view.clone();
-                let path = path.clone();
-                sub.submenu(target.label(), window, cx, move |scales, window, _| {
-                    SCALES.into_iter().fold(scales, |scales, scale| {
-                        scales.item(
-                            path_item(
-                                format!("{scale}%"),
-                                &view,
-                                window,
-                                &path,
-                                move |this, p, _, cx| {
-                                    this.start_conversion(p.to_path_buf(), target, scale, cx)
-                                },
-                            )
-                            .disabled(is_noop(&path, target, scale)),
-                        )
-                    })
-                })
+        convert_items(sub, &view, &paths, window, cx)
+    })
+}
+
+/// "Remove metadata" for the JPEG, PNG and WebP files among `paths`; disabled when there are none.
+pub(super) fn strip_item(
+    view: &Entity<PixoraApp>,
+    window: &mut Window,
+    paths: &[PathBuf],
+) -> PopupMenuItem {
+    let strippable: Vec<PathBuf> = paths.iter().filter(|p| can_strip(p)).cloned().collect();
+    let disabled = strippable.is_empty();
+    app_item("Remove metadata", view, window, move |this, _, cx| {
+        this.start_job(strippable.clone(), Job::StripMetadata, cx)
+    })
+    .disabled(disabled)
+}
+
+/// Context menu of a tile inside a multi-selection: acts on every selected photo.
+fn batch_menu(
+    menu: PopupMenu,
+    view: &Entity<PixoraApp>,
+    paths: &[PathBuf],
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let n = paths.len();
+    let rating_view = view.clone();
+    let menu = menu.label(format!("{n} selected")).separator();
+    let menu = convert_submenu(menu, view, paths, window, cx);
+    let menu = menu
+        .item(strip_item(view, window, paths))
+        .separator()
+        .item(app_item("Pick", view, window, |this, _, cx| {
+            this.mark_selection(|m| m.flag = Flag::Pick, cx)
+        }))
+        .item(app_item("Reject", view, window, |this, _, cx| {
+            this.mark_selection(|m| m.flag = Flag::Reject, cx)
+        }))
+        .item(app_item("Unflag", view, window, |this, _, cx| {
+            this.mark_selection(|m| m.flag = Flag::None, cx)
+        }))
+        .submenu("Rating", window, cx, move |sub, window, _| {
+            (0..=5u8).fold(sub, |sub, stars| {
+                sub.item(app_item(
+                    stars_label(stars),
+                    &rating_view,
+                    window,
+                    move |this, _, cx| this.mark_selection(move |m| m.stars = stars, cx),
+                ))
             })
-            .separator();
-        [Target::Gif, Target::GifLow, Target::Ico, Target::Pdf]
-            .into_iter()
-            .fold(sub, |sub, target| {
-                sub.item(
-                    path_item(
-                        target.label(),
-                        &view,
-                        window,
-                        &path,
-                        move |this, p, _, cx| {
-                            this.start_conversion(p.to_path_buf(), target, 100, cx)
-                        },
-                    )
-                    .disabled(is_noop(&path, target, 100)),
+        })
+        .separator();
+    menu.item(app_item(
+        format!("Move {n} to Recycle Bin…"),
+        view,
+        window,
+        |this, window, cx| this.prompt_recycle(this.selected_paths(), window, cx),
+    ))
+}
+
+/// One filter criterion (Format, Camera, Lens, Year) as a submenu of the values found in the folder.
+fn criterion_submenu(
+    menu: PopupMenu,
+    c: Criterion,
+    view: &Entity<PixoraApp>,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let view = view.clone();
+    menu.submenu(c.label(), window, cx, move |sub, window, cx| {
+        // Read when the menu opens, so the folder is walked only then and not on every render.
+        let app = view.read(cx);
+        let current = app.meta_filter.get(c).map(str::to_owned);
+        let loading = app.meta_loading && c != Criterion::Format;
+        let values = criterion_values(c, &app.images, &app.meta);
+        let sub = sub.item(
+            app_item("Any", &view, window, move |this, _, cx| {
+                this.meta_filter.set(c, None);
+                this.recompute_visible();
+                cx.notify();
+            })
+            .checked(current.is_none()),
+        );
+        if loading {
+            return sub.label("Reading metadata…");
+        }
+        if values.is_empty() {
+            return sub.label("No data");
+        }
+        values.into_iter().fold(sub, |sub, (value, count)| {
+            let checked = current.as_deref() == Some(value.as_str());
+            let chosen = value.clone();
+            sub.item(
+                app_item(
+                    format!("{value} ({count})"),
+                    &view,
+                    window,
+                    move |this, _, cx| {
+                        this.meta_filter.set(c, Some(chosen.clone()));
+                        this.recompute_visible();
+                        cx.notify();
+                    },
                 )
-            })
+                .checked(checked),
+            )
+        })
     })
 }
 
@@ -211,36 +331,72 @@ impl PixoraApp {
 
         let view = cx.entity();
         let focus = self.focus.clone();
+        let selection_view = view.clone();
+        let dup_scanned = self.duplicates.is_some();
+        let dup_count: usize = self.duplicates.iter().flatten().map(Vec::len).sum();
+        let no_duplicates = self
+            .duplicates
+            .as_ref()
+            .is_none_or(|groups| groups.is_empty());
         let filters = [
             (Filter::All, "All", self.images.len()),
             (Filter::Picked, "Picked", picked),
             (Filter::Rejected, "Rejected", rejected),
             (Filter::Unflagged, "Unflagged", unflagged),
+            (Filter::Duplicates, "Duplicates", dup_count),
         ];
         let active = filter_index(&filters, self.filter);
+        let meta_active = self.meta_filter.active_count();
+        let mut filter_label = match (self.filter, self.duplicate_progress) {
+            (Filter::Duplicates, Some((done, total))) => format!("Duplicates {done}/{total}"),
+            _ => format!("{} {}", filters[active].1, self.visible.len()),
+        };
+        if meta_active > 0 {
+            filter_label.push_str(&format!(" · +{meta_active}"));
+        }
         let filter_view = view.clone();
         toolbar = toolbar.child(
             Button::new("filter")
                 .icon(IconName::ListFilter)
-                .label(format!("{} {}", filters[active].1, filters[active].2))
+                .label(filter_label)
                 .ghost()
                 .on_dark(cx)
-                .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, _| {
-                    filters.iter().fold(menu, |menu, &(filter, name, count)| {
-                        menu.item(
-                            app_item(
-                                format!("{name} {count}"),
-                                &filter_view,
-                                window,
-                                move |this, _, cx| {
+                .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
+                    let menu = filters
+                        .iter()
+                        .fold(menu, |menu, &(filter, name, count)| {
+                            let label = if filter == Filter::Duplicates && !dup_scanned {
+                                name.to_owned()
+                            } else {
+                                format!("{name} {count}")
+                            };
+                            menu.item(
+                                app_item(label, &filter_view, window, move |this, _, cx| {
                                     this.filter = filter;
+                                    if filter == Filter::Duplicates {
+                                        this.ensure_duplicates(cx);
+                                    }
                                     this.recompute_visible();
                                     cx.notify();
-                                },
+                                })
+                                .checked(filters[active].0 == filter),
                             )
-                            .checked(filters[active].0 == filter),
-                        )
-                    })
+                        })
+                        .separator();
+                    let menu = Criterion::ALL
+                        .into_iter()
+                        .fold(menu, |menu, c| {
+                            criterion_submenu(menu, c, &filter_view, window, cx)
+                        })
+                        .separator();
+                    menu.item(
+                        app_item("Clear filters", &filter_view, window, |this, _, cx| {
+                            this.meta_filter = MetaFilter::default();
+                            this.recompute_visible();
+                            cx.notify();
+                        })
+                        .disabled(meta_active == 0),
+                    )
                 }),
         );
 
@@ -323,6 +479,15 @@ impl PixoraApp {
                             )
                             .disabled(rejected == 0),
                         )
+                        .item(
+                            app_item(
+                                "Reject duplicates (keep largest)",
+                                &view,
+                                window,
+                                |this, _, cx| this.reject_duplicates(cx),
+                            )
+                            .disabled(no_duplicates),
+                        )
                         .separator()
                         .item(
                             PopupMenuItem::new("Set as default photo viewer…")
@@ -335,6 +500,16 @@ impl PixoraApp {
 
         let item_count = self.subdirs.len() + self.visible.len();
         if self.folder.is_none() || item_count == 0 {
+            let message = match (self.filter, self.duplicate_progress) {
+                (Filter::Duplicates, Some((done, total))) => {
+                    format!("Finding duplicates… {done} / {total}")
+                }
+                (Filter::Duplicates, None) => "No duplicates found".to_owned(),
+                _ if self.meta_filter.active_count() > 0 => {
+                    "No photos match these filters".to_owned()
+                }
+                _ => "No photos here".to_owned(),
+            };
             return div()
                 .size_full()
                 .flex()
@@ -350,7 +525,7 @@ impl PixoraApp {
                         .justify_center()
                         .gap(px(12.0))
                         .text_color(rgb(0xa1a1aa))
-                        .child("No photos here")
+                        .child(message)
                         .child(
                             Button::new("empty-open")
                                 .icon(IconName::FolderOpen)
@@ -375,12 +550,118 @@ impl PixoraApp {
                 this.render_grid_rows(range, cols, tile_px, thumb_px, cx)
             }),
         );
+        let selection_bar = (!self.selected.is_empty()).then(|| {
+            let paths = self.selected_paths();
+            let strippable: Vec<PathBuf> = paths.iter().filter(|p| can_strip(p)).cloned().collect();
+            let count = paths.len();
+            let convert_view = selection_view.clone();
+            let rating_view = selection_view.clone();
+            div()
+                .h(px(40.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .px(px(10.0))
+                .bg(rgba(BAR_TINT))
+                .border_b(px(1.0))
+                .border_color(rgb(0x27272a))
+                .child(
+                    Button::new("selection-clear")
+                        .icon(IconName::X)
+                        .tooltip("Clear selection (Esc)")
+                        .ghost()
+                        .on_dark(cx)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.selected.clear();
+                            this.select_anchor = None;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    div()
+                        .text_color(rgb(0xe4e4e7))
+                        .text_size(px(13.0))
+                        .child(format!("{count} selected")),
+                )
+                .child(div().flex_1())
+                .child(
+                    Button::new("selection-convert")
+                        .label("Convert to")
+                        .ghost()
+                        .on_dark(cx)
+                        .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
+                            convert_items(menu, &convert_view, &paths, window, cx)
+                        }),
+                )
+                .child(
+                    Button::new("selection-strip")
+                        .icon(IconName::Eraser)
+                        .label("Remove metadata")
+                        .ghost()
+                        .on_dark(cx)
+                        .disabled(strippable.is_empty())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.start_job(strippable.clone(), Job::StripMetadata, cx)
+                        })),
+                )
+                .child(
+                    Button::new("selection-pick")
+                        .icon(IconName::Check)
+                        .label("Pick")
+                        .ghost()
+                        .on_dark(cx)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.mark_selection(|m| m.flag = Flag::Pick, cx)
+                        })),
+                )
+                .child(
+                    Button::new("selection-reject")
+                        .icon(IconName::X)
+                        .label("Reject")
+                        .ghost()
+                        .on_dark(cx)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.mark_selection(|m| m.flag = Flag::Reject, cx)
+                        })),
+                )
+                .child(
+                    Button::new("selection-rating")
+                        .icon(IconName::Star)
+                        .label("Rating")
+                        .ghost()
+                        .on_dark(cx)
+                        .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, _| {
+                            (0..=5u8).fold(menu, |menu, stars| {
+                                menu.item(app_item(
+                                    stars_label(stars),
+                                    &rating_view,
+                                    window,
+                                    move |this, _, cx| {
+                                        this.mark_selection(move |m| m.stars = stars, cx)
+                                    },
+                                ))
+                            })
+                        }),
+                )
+                .child(
+                    Button::new("selection-recycle")
+                        .icon(IconName::Trash)
+                        .label("Recycle Bin")
+                        .ghost()
+                        .on_dark(cx)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.prompt_recycle(this.selected_paths(), window, cx)
+                        })),
+                )
+        });
         div()
             .size_full()
             .flex()
             .flex_col()
             .bg(rgba(SURFACE_TINT))
             .child(toolbar)
+            .children(selection_bar)
             .child(div().flex_1().min_h_0().child(grid.size_full()))
     }
 
@@ -457,6 +738,54 @@ impl PixoraApp {
         cx.notify();
     }
 
+    fn click_tile(
+        &mut self,
+        index: usize,
+        modifiers: Modifiers,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path = self.images[index].clone();
+        let anchor = self
+            .select_anchor
+            .as_ref()
+            .and_then(|a| self.images.iter().position(|p| p == a));
+        match anchor {
+            Some(from) if modifiers.shift => {
+                for i in visible_range(&self.visible, from, index) {
+                    self.selected.insert(self.images[i].clone());
+                }
+            }
+            // While anything is selected, a plain click toggles a tile instead of opening it.
+            _ if modifiers.control || modifiers.shift || !self.selected.is_empty() => {
+                if !self.selected.remove(&path) {
+                    self.selected.insert(path.clone());
+                }
+                self.select_anchor = Some(path);
+            }
+            _ => return self.open_viewer(index, window, cx),
+        }
+        cx.notify();
+    }
+
+    pub(super) fn on_select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
+        self.selected
+            .extend(self.visible.iter().map(|&i| self.images[i].clone()));
+        self.select_anchor = self.visible.first().map(|&i| self.images[i].clone());
+        cx.notify();
+    }
+
+    pub(super) fn on_clear_selection(
+        &mut self,
+        _: &ClearSelection,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected.clear();
+        self.select_anchor = None;
+        cx.notify();
+    }
+
     fn render_grid_rows(
         &mut self,
         range: std::ops::Range<usize>,
@@ -466,6 +795,7 @@ impl PixoraApp {
         cx: &mut Context<Self>,
     ) -> Vec<Div> {
         let item_count = self.subdirs.len() + self.visible.len();
+        let batch: Option<Vec<PathBuf>> = (self.selected.len() > 1).then(|| self.selected_paths());
         let mut rows = Vec::with_capacity(range.len());
         for row_index in range {
             let mut row = div().flex().gap(px(8.0)).px(px(10.0)).pb(px(8.0));
@@ -584,6 +914,29 @@ impl PixoraApp {
                         );
                     }
 
+                    let selected = self.selected.contains(&path);
+                    let mut thumb_box = div()
+                        .relative()
+                        .w(px(thumb_px))
+                        .h(px(thumb_px))
+                        .child(thumb)
+                        .child(badges);
+                    if self.filter == Filter::Duplicates
+                        && let Some(n) = self.duplicate_group.get(&path)
+                    {
+                        thumb_box = thumb_box.child(
+                            div()
+                                .absolute()
+                                .top(px(6.0))
+                                .left(px(6.0))
+                                .px(px(6.0))
+                                .rounded(px(4.0))
+                                .bg(rgb(0x111827))
+                                .text_color(rgb(0xe5e7eb))
+                                .text_size(px(11.0))
+                                .child(format!("#{n}")),
+                        );
+                    }
                     let mut tile = div()
                         .id(SharedString::from(format!("img:{}", path.display())))
                         .w(px(tile_px))
@@ -594,18 +947,11 @@ impl PixoraApp {
                         .cursor_pointer()
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(move |this, _, window, cx| {
-                                this.open_viewer(image_index, window, cx);
+                            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                                this.click_tile(image_index, event.modifiers, window, cx);
                             }),
                         )
-                        .child(
-                            div()
-                                .relative()
-                                .w(px(thumb_px))
-                                .h(px(thumb_px))
-                                .child(thumb)
-                                .child(badges),
-                        );
+                        .child(thumb_box);
                     if mark.stars > 0 {
                         tile = tile.child(
                             div()
@@ -633,13 +979,29 @@ impl PixoraApp {
                             .truncate()
                             .child(name),
                     );
+                    if selected {
+                        tile = tile.child(
+                            div()
+                                .absolute()
+                                .top(px(0.0))
+                                .left(px(0.0))
+                                .size_full()
+                                .rounded(px(8.0))
+                                .border_2()
+                                .border_color(rgb(0x3b82f6)),
+                        );
+                    }
                     if mark.flag == Flag::Reject {
                         tile = tile.opacity(0.5);
                     }
                     let menu_view = cx.entity();
                     let menu_path = path.clone();
                     let editable = is_editable(&path);
+                    let batch_paths = if selected { batch.clone() } else { None };
                     row = row.child(tile.context_menu(move |menu, window, cx| {
+                        if let Some(paths) = &batch_paths {
+                            return batch_menu(menu, &menu_view, paths, window, cx);
+                        }
                         let rating_view = menu_view.clone();
                         let rating_path = menu_path.clone();
                         let menu = menu
@@ -716,14 +1078,17 @@ impl PixoraApp {
                                 })
                             })
                             .separator();
-                        let menu =
-                            convert_submenu(menu, &menu_view, &menu_path, window, cx).separator();
+                        let paths = std::slice::from_ref(&menu_path);
+                        let menu = convert_submenu(menu, &menu_view, paths, window, cx);
+                        let menu = menu.item(strip_item(&menu_view, window, paths)).separator();
                         path_items(menu, &menu_path).separator().item(path_item(
                             "Move to Recycle Bin…",
                             &menu_view,
                             window,
                             &menu_path,
-                            |this, p, window, cx| this.prompt_recycle(p.to_path_buf(), window, cx),
+                            |this, p, window, cx| {
+                                this.prompt_recycle(vec![p.to_path_buf()], window, cx)
+                            },
                         ))
                     }));
                 }
@@ -731,5 +1096,28 @@ impl PixoraApp {
             rows.push(row);
         }
         rows
+    }
+}
+
+/// Images between `from` and `to` (inclusive) in on-screen order; just `to` when `from` is hidden.
+fn visible_range(visible: &[usize], from: usize, to: usize) -> Vec<usize> {
+    match (
+        visible.iter().position(|&i| i == from),
+        visible.iter().position(|&i| i == to),
+    ) {
+        (Some(a), Some(b)) => visible[a.min(b)..=a.max(b)].to_vec(),
+        _ => vec![to],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::visible_range;
+
+    #[test]
+    fn visible_range_follows_screen_order() {
+        assert_eq!(visible_range(&[5, 2, 9, 7], 2, 7), [2, 9, 7]);
+        assert_eq!(visible_range(&[5, 2, 9, 7], 7, 2), [2, 9, 7]);
+        assert_eq!(visible_range(&[5, 2, 9, 7], 4, 9), [9]);
     }
 }

@@ -1,12 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod catalog;
 mod conversion;
 mod edit;
 mod editor;
 mod gallery;
 mod info;
 mod marks;
+mod metadata;
 #[cfg(windows)]
 mod register;
 mod scan;
@@ -14,7 +16,7 @@ mod thumbs;
 mod viewer;
 
 use app::PixoraApp;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use gpui_kit::assets::AllAssets;
 use gpui_kit::{
@@ -48,6 +50,8 @@ gpui_kit::actions!(
         TogglePlayback,
         NextFrame,
         PrevFrame,
+        SelectAll,
+        ClearSelection,
     ]
 );
 
@@ -55,6 +59,27 @@ fn main() {
     let args: Vec<_> = std::env::args_os().collect();
     // `--system` targets all users (HKLM); the installer passes it for an all-users install.
     let system = args.iter().any(|arg| arg == "--system");
+    if let Some(i) = args.iter().position(|arg| arg == "--convert") {
+        let target = args
+            .get(i + 1)
+            .and_then(|t| conversion::Target::from_ext(&t.to_string_lossy()));
+        let file = args.get(i + 2).map(PathBuf::from);
+        let result = match (target, &file) {
+            (Some(target), Some(file)) => conversion::convert(file, target, 100).map(drop),
+            _ => Err(anyhow::anyhow!(
+                "Usage: pixora --convert png|jpg|webp|gif|ico|pdf <file>"
+            )),
+        };
+        finish_shell_command(result, "convert", file.as_deref());
+    }
+    if let Some(i) = args.iter().position(|arg| arg == "--strip-metadata") {
+        let file = args.get(i + 1).map(PathBuf::from);
+        let result = match &file {
+            Some(file) => metadata::strip_metadata(file).map(drop),
+            None => Err(anyhow::anyhow!("Usage: pixora --strip-metadata <file>")),
+        };
+        finish_shell_command(result, "remove metadata from", file.as_deref());
+    }
     if args.iter().any(|arg| arg == "--register") {
         attach_console();
         if let Err(error) = register::register(system) {
@@ -109,6 +134,18 @@ fn main() {
             KeyBinding::new("5", Rate5, Some("Viewer")),
             KeyBinding::new("`", Rate0, Some("Viewer")),
             KeyBinding::new("f5", Refresh, Some("Gallery")),
+            KeyBinding::new("ctrl-a", SelectAll, Some("Gallery")),
+            KeyBinding::new("escape", ClearSelection, Some("Gallery")),
+            KeyBinding::new("p", Pick, Some("Gallery")),
+            KeyBinding::new("x", Reject, Some("Gallery")),
+            KeyBinding::new("u", Unflag, Some("Gallery")),
+            KeyBinding::new("1", Rate1, Some("Gallery")),
+            KeyBinding::new("2", Rate2, Some("Gallery")),
+            KeyBinding::new("3", Rate3, Some("Gallery")),
+            KeyBinding::new("4", Rate4, Some("Gallery")),
+            KeyBinding::new("5", Rate5, Some("Gallery")),
+            KeyBinding::new("`", Rate0, Some("Gallery")),
+            KeyBinding::new("delete", MoveToRecycleBin, Some("Gallery")),
             KeyBinding::new("f5", Refresh, Some("Viewer")),
             KeyBinding::new("delete", MoveToRecycleBin, Some("Viewer")),
             KeyBinding::new("space", TogglePlayback, Some("Viewer")),
@@ -145,4 +182,36 @@ fn attach_console() {
             windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS,
         );
     }
+}
+
+/// Explorer menu commands run without a window; only failures are shown.
+fn finish_shell_command(result: anyhow::Result<()>, verb: &str, file: Option<&Path>) -> ! {
+    if let Err(error) = result {
+        let name = file
+            .and_then(Path::file_name)
+            .unwrap_or_default()
+            .to_string_lossy();
+        show_error(&format!("Pixora could not {verb} \"{name}\": {error:#}"));
+        std::process::exit(1);
+    }
+    std::process::exit(0);
+}
+
+fn show_error(text: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+    let wide = |s: &str| {
+        s.encode_utf16()
+            .chain(std::iter::once(0))
+            .collect::<Vec<u16>>()
+    };
+    let (text, caption) = (wide(text), wide("Pixora"));
+    // SAFETY: both buffers are NUL-terminated UTF-16 that outlive the call; a null owner window is allowed.
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            caption.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        )
+    };
 }

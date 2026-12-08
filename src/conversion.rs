@@ -1,4 +1,4 @@
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
@@ -10,7 +10,7 @@ use image::codecs::png::PngEncoder;
 use image::imageops::{self, FilterType};
 use image::{AnimationDecoder, DynamicImage, ExtendedColorType, Frame, RgbImage, RgbaImage};
 
-use crate::scan::{is_gif, unique_path};
+use crate::scan::{create_unique, is_gif};
 use crate::thumbs::decode_oriented;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -35,6 +35,20 @@ impl Target {
             Self::Ico => "ICO",
             Self::Pdf => "PDF",
         }
+    }
+
+    /// Parses the Explorer menu argument: png, jpg, webp, gif, ico or pdf.
+    pub fn from_ext(ext: &str) -> Option<Self> {
+        [
+            Self::Png,
+            Self::Jpg,
+            Self::Webp,
+            Self::Gif,
+            Self::Ico,
+            Self::Pdf,
+        ]
+        .into_iter()
+        .find(|t| t.ext() == ext)
     }
 
     pub fn ext(self) -> &'static str {
@@ -74,18 +88,7 @@ pub fn convert(source: &Path, target: Target, scale: u32) -> Result<PathBuf> {
         (_, 100) => stem.into_owned(),
         _ => format!("{stem}_{scale}"),
     };
-    let (path, file) = loop {
-        let candidate = unique_path(parent, &stem, target.ext());
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(file) => break (candidate, file),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error.into()),
-        }
-    };
+    let (path, file) = create_unique(parent, &stem, target.ext())?;
     let mut writer = BufWriter::new(file);
     let result = encode(source, target, scale, &mut writer).and_then(|()| Ok(writer.flush()?));
     drop(writer);
