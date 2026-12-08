@@ -32,12 +32,12 @@
 
 ## Features
 
-- **Gallery**: browse a folder as a thumbnail grid, open subfolders, and filter by All, Picked, Rejected, or Unflagged.
+- **Gallery**: browse a folder as a thumbnail grid, open subfolders, and filter by All, Picked, Rejected, Unflagged, or Duplicates. Format, Camera, Lens and Year filters combine with the flag filter.
 - **Viewer**: shows photos at native size without upscaling blur. Mouse-wheel zoom, drag to pan (the photo never slides past its own edges), fullscreen, and EXIF orientation support.
 - **Info panel**: file size, dimensions, camera, lens, exposure, ISO, GPS, and a brightness histogram.
-- **Culling**: pick (`P`), reject (`X`), and rate 1–5 stars, then move every rejected photo into a `_rejected` subfolder in one click.
-- **Basic editing**: rotate, flip, and crop. Edits are always saved as a new `name_edited.ext` copy, so the original is never touched.
-- **Windows integration**: shows up in *Open with* and *Default apps*, and uses a translucent Acrylic window.
+- **Culling**: pick (`P`), reject (`X`), and rate 1–5 stars, then move every rejected photo into a `_rejected` subfolder in one click. Ctrl+click, Shift+click, or Ctrl+A selects several photos for batch culling, conversion, metadata removal or recycling.
+- **Remove metadata**: writes a `name_clean.ext` copy without EXIF, GPS, XMP, IPTC or comments. JPEG, PNG and WebP keep their pixels unless an EXIF rotation has to be baked in.
+- **Windows integration**: shows up in *Open with* and *Default apps*, uses a translucent Acrylic window, and adds a **Pixora ▸** Explorer menu for converting photos or removing metadata without opening the app.
 
 **Supported formats:** JPEG, PNG, GIF (animated), WebP (animated), AVIF (view only), BMP, TIFF, ICO, TGA, QOI. Animations have play/pause (Space) and frame stepping (`,` and `.`). Editing is available for JPEG, PNG, WebP, BMP, and TIFF. HEIC and camera RAW files are not supported.
 
@@ -78,6 +78,8 @@ Ratings and flags are kept in `%LOCALAPPDATA%\Pixora\marks.json`. Delete that fo
 | `1`–`5`, `` ` `` | Set star rating; `` ` `` clears it |
 
 You can also use the mouse wheel to zoom, drag to pan, and double-click to toggle 2× zoom.
+
+In the gallery: `Ctrl+A` selects all visible photos, `Esc` clears the selection, `P` / `X` / `U` pick, reject or unflag the selection, `1`–`5` and `` ` `` rate it, and `Delete` recycles it.
 
 ## Build from source
 
