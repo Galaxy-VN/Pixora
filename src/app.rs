@@ -3,11 +3,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
+use gpui_kit::component::slider::{SliderEvent, SliderScale, SliderState};
 use gpui_kit::component::{WindowExt, notification::Notification};
 use gpui_kit::{
     App, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
     ParentElement, Pixels, Point, PromptLevel, Render, RenderImage, RetainAllImageCache,
-    SharedString, Styled, Task, Window, div, point, px, rgb,
+    SharedString, Size, Styled, Subscription, Task, Window, div, point, px, rgb, size,
 };
 
 use crate::catalog::{MetaFilter, PhotoMeta, fingerprint, group_duplicates, read_meta};
@@ -127,7 +128,11 @@ pub struct PixoraApp {
     thumb_queue: VecDeque<PathBuf>,
     thumbs_in_flight: usize,
     thumb_generation: u64,
-    pub(super) zoom: f32,
+    /// None fits the window; Some(s) draws s logical pixels per image pixel (1.0 = 100%).
+    pub(super) zoom: Option<f32>,
+    pub(super) viewer_area: Size<Pixels>,
+    pub(super) zoom_slider: Entity<SliderState>,
+    _zoom_subscription: Subscription,
     pub(super) pan: Point<Pixels>,
     pub(super) drag_from: Option<Point<Pixels>>,
     pub(super) viewer_cache: Entity<RetainAllImageCache>,
@@ -163,6 +168,25 @@ pub struct PixoraApp {
 
 impl PixoraApp {
     pub fn new(start: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let zoom_slider = cx.new(|_| {
+            SliderState::new()
+                .min(1.0)
+                .max(1000.0)
+                .step(1.0)
+                .scale(SliderScale::Logarithmic)
+                .default_value(100.0)
+        });
+        let zoom_subscription = cx.subscribe_in(
+            &zoom_slider,
+            window,
+            |this, _, event: &SliderEvent, window, cx| match event {
+                SliderEvent::Change(value) => this.set_zoom(value.start() / 100.0, cx),
+                SliderEvent::Release(value) => {
+                    this.set_zoom(value.start() / 100.0, cx);
+                    window.focus(&this.focus, cx);
+                }
+            },
+        );
         let mut app = Self {
             folder: None,
             subdirs: Vec::new(),
@@ -182,7 +206,8 @@ impl PixoraApp {
             thumb_queue: VecDeque::new(),
             thumbs_in_flight: 0,
             thumb_generation: 0,
-            zoom: 1.0,
+            zoom: None,
+            viewer_area: size(px(1.0), px(1.0)),
             pan: point(px(0.0), px(0.0)),
             drag_from: None,
             viewer_cache: RetainAllImageCache::new(cx),
@@ -214,6 +239,8 @@ impl PixoraApp {
             duplicate_group: HashMap::new(),
             duplicate_progress: None,
             duplicate_task: None,
+            zoom_slider,
+            _zoom_subscription: zoom_subscription,
         };
 
         if let Some(path) = start {
@@ -382,7 +409,7 @@ impl PixoraApp {
     }
 
     pub(super) fn reset_view(&mut self) {
-        self.zoom = 1.0;
+        self.zoom = None;
         self.pan = point(px(0.0), px(0.0));
         self.drag_from = None;
     }

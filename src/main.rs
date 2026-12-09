@@ -9,6 +9,7 @@ mod gallery;
 mod info;
 mod marks;
 mod metadata;
+mod raw;
 #[cfg(windows)]
 mod register;
 mod scan;

@@ -4,9 +4,18 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 pub const EXTS: &[&str] = &[
-    "jpg", "jpeg", "png", "gif", "webp", "avif", "bmp", "tif", "tiff", "ico", "tga", "qoi",
+    "jpg", "jpeg", "png", "gif", "webp", "avif", "bmp", "tif", "tiff", "ico", "tga", "qoi", "heic",
+    "heif", "hif", "dng", "cr2", "cr3", "crw", "nef", "nrw", "arw", "srf", "sr2", "orf", "rw2",
+    "raf", "pef", "srw", "3fr", "fff", "iiq", "erf", "kdc", "dcr", "mef", "mos", "mrw", "x3f",
 ];
 
+/// HEIF stills decoded by heif-oxide (`hif` is Fujifilm's extension).
+pub const HEIF_EXTS: &[&str] = &["heic", "heif", "hif"];
+/// Camera RAW formats rawler decodes.
+pub const RAW_EXTS: &[&str] = &[
+    "dng", "cr2", "cr3", "crw", "nef", "nrw", "arw", "srf", "sr2", "orf", "rw2", "raf", "pef",
+    "srw", "3fr", "fff", "iiq", "erf", "kdc", "dcr", "mef", "mos", "mrw", "x3f",
+];
 pub const EDITABLE: &[&str] = &["jpg", "jpeg", "png", "webp", "bmp", "tif", "tiff"];
 
 pub fn is_image(path: &Path) -> bool {
@@ -42,9 +51,27 @@ pub fn is_avif(path: &Path) -> bool {
         .is_some_and(|ext| ext.as_encoded_bytes().eq_ignore_ascii_case(b"avif"))
 }
 
-/// Formats the viewer decodes itself (animation or AVIF) instead of passing the path to GPUI's `img`.
+pub fn is_heif(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| {
+        HEIF_EXTS.iter().any(|allowed| {
+            ext.as_encoded_bytes()
+                .eq_ignore_ascii_case(allowed.as_bytes())
+        })
+    })
+}
+
+pub fn is_raw(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| {
+        RAW_EXTS.iter().any(|allowed| {
+            ext.as_encoded_bytes()
+                .eq_ignore_ascii_case(allowed.as_bytes())
+        })
+    })
+}
+
+/// Formats the viewer decodes itself (animation, AVIF, HEIF, RAW) instead of passing the path to GPUI's img.
 pub fn is_frame_source(path: &Path) -> bool {
-    is_gif(path) || is_webp(path) || is_avif(path)
+    is_gif(path) || is_webp(path) || is_avif(path) || is_heif(path) || is_raw(path)
 }
 
 pub fn scan_folder(dir: &Path) -> io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
@@ -375,5 +402,20 @@ mod tests {
         assert_eq!(order(SortKey::Modified, false), ["b.jpg", "c.jpg", "a.jpg"]);
         assert_eq!(order(SortKey::Size, false), ["c.jpg", "b.jpg", "a.jpg"]);
         assert_eq!(order(SortKey::Size, true), ["a.jpg", "b.jpg", "c.jpg"]);
+    }
+
+    #[test]
+    fn heif_and_raw_are_images() {
+        for name in ["a.HEIC", "b.hif", "c.CR3", "d.nef"] {
+            let path = Path::new(name);
+            assert!(
+                is_image(path) && is_frame_source(path),
+                "{name} should be an image the viewer decodes itself"
+            );
+        }
+        assert!(is_heif(Path::new("b.hif")));
+        assert!(is_raw(Path::new("c.CR3")));
+        assert!(!is_raw(Path::new("a.HEIC")));
+        assert!(!is_editable(Path::new("c.CR3")));
     }
 }

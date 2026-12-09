@@ -11,7 +11,7 @@ use image::codecs::webp::WebPDecoder;
 use image::metadata::Orientation;
 use image::{AnimationDecoder, Delay, DynamicImage, Frame, ImageDecoder, ImageReader};
 
-use crate::scan::{is_avif, is_gif, is_webp};
+use crate::scan::{is_avif, is_gif, is_heif, is_raw, is_webp};
 
 pub const THUMB: u32 = 192;
 
@@ -27,6 +27,12 @@ pub fn decode_oriented(path: &Path) -> Result<DynamicImage> {
     if is_avif(path) {
         return decode_avif(path);
     }
+    if is_heif(path) {
+        return decode_heif(path);
+    }
+    if is_raw(path) {
+        return crate::raw::decode(path, false);
+    }
     let mut decoder = ImageReader::open(path)?
         .with_guessed_format()?
         .into_decoder()?;
@@ -36,6 +42,30 @@ pub fn decode_oriented(path: &Path) -> Result<DynamicImage> {
     let mut image = DynamicImage::from_decoder(decoder)?;
     image.apply_orientation(orientation);
     Ok(image)
+}
+
+/// heif-oxide already applies irot/imir/clap; EXIF orientation inside HEIF is informational and ignored.
+fn decode_heif(path: &Path) -> Result<DynamicImage> {
+    use heif_oxide::Pixels;
+    use image::ImageBuffer;
+    let image = heif_oxide::decode_file(path)
+        .map_err(|error| anyhow::anyhow!("HEIF decode failed: {error}"))?;
+    let (w, h) = (image.width, image.height);
+    let mismatch = || anyhow::anyhow!("HEIF buffer size mismatch");
+    Ok(match image.pixels {
+        Pixels::Rgb8(v) => {
+            DynamicImage::ImageRgb8(ImageBuffer::from_raw(w, h, v).ok_or_else(mismatch)?)
+        }
+        Pixels::Rgba8(v) => {
+            DynamicImage::ImageRgba8(ImageBuffer::from_raw(w, h, v).ok_or_else(mismatch)?)
+        }
+        Pixels::Rgb16(v) => {
+            DynamicImage::ImageRgb16(ImageBuffer::from_raw(w, h, v).ok_or_else(mismatch)?)
+        }
+        Pixels::Rgba16(v) => {
+            DynamicImage::ImageRgba16(ImageBuffer::from_raw(w, h, v).ok_or_else(mismatch)?)
+        }
+    })
 }
 
 fn decode_avif(path: &Path) -> Result<DynamicImage> {
@@ -101,6 +131,14 @@ pub fn read_dimensions(path: &Path) -> Result<(u32, u32)> {
             .map_err(|error| anyhow::anyhow!("AVIF parse failed: {error:?}"))?;
         return Ok((meta.max_frame_width.get(), meta.max_frame_height.get()));
     }
+    if is_heif(path) {
+        let meta = heif_oxide::read_metadata(&std::fs::read(path)?)
+            .map_err(|error| anyhow::anyhow!("HEIF parse failed: {error}"))?;
+        return Ok((meta.width, meta.height));
+    }
+    if is_raw(path) {
+        return crate::raw::dimensions(path);
+    }
     let mut decoder = ImageReader::open(path)?
         .with_guessed_format()?
         .into_decoder()?;
@@ -114,8 +152,13 @@ pub fn read_dimensions(path: &Path) -> Result<(u32, u32)> {
     })
 }
 
+// shortcut: HEIC thumbnails fully decode the primary image (~0.3–1 s each), read the embedded thmb item if large HEIC folders feel slow; gallery RAW thumbnails likewise full-decode the preview (raw::decode's thumbnail path may still be a full preview)
 pub fn decode_thumbnail(path: &Path) -> Result<Arc<RenderImage>> {
-    let image = decode_oriented(path)?;
+    let image = if is_raw(path) {
+        crate::raw::decode(path, true)?
+    } else {
+        decode_oriented(path)?
+    };
     let image = if image.width() > THUMB || image.height() > THUMB {
         image.thumbnail(THUMB, THUMB)
     } else {
@@ -329,5 +372,30 @@ mod tests {
     fn decode_frames_keeps_still_avif_as_one_frame() {
         let frames = decode_frames(&fixture("red.avif")).expect("decode avif");
         assert_eq!(frames.images.len(), 1);
+    }
+
+    #[test]
+    fn heic_decodes_and_reports_dimensions() {
+        let path = fixture("red.heic");
+        assert_eq!(read_dimensions(&path).expect("dimensions"), (64, 64));
+        let image = decode_oriented(&path).expect("decode heic");
+        assert_eq!((image.width(), image.height()), (64, 64));
+        let pixel = image.to_rgb8().get_pixel(32, 32).0;
+        assert!(
+            pixel[0] > 200 && pixel[1] < 60 && pixel[2] < 60,
+            "{pixel:?}"
+        );
+        let frames = decode_frames(&path).expect("decode heic frames");
+        assert_eq!(frames.images.len(), 1);
+    }
+
+    #[test]
+    fn corrupt_raw_is_an_error() {
+        let temp = TempDir::new("raw");
+        let path = temp.0.join("x.nef");
+        std::fs::write(&path, b"not a raw file").expect("write corrupt raw");
+        assert!(decode_oriented(&path).is_err());
+        assert!(decode_thumbnail(&path).is_err());
+        assert!(read_dimensions(&path).is_err());
     }
 }

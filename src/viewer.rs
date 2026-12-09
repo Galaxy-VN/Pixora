@@ -14,6 +14,7 @@ use crate::{
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::menu::DropdownMenu;
+use gpui_kit::component::slider::Slider;
 use gpui_kit::component::{Disableable, Selectable};
 use gpui_kit::{
     Anchor, AppContext, Bounds, Context, Div, InteractiveElement, IntoElement, MouseButton,
@@ -85,33 +86,6 @@ impl PixoraApp {
                     .child(position),
             );
             toolbar = toolbar.child(
-                Button::new("zoom-out")
-                    .icon(IconName::ZoomOut)
-                    .tooltip("Zoom out (-)")
-                    .ghost()
-                    .on_dark(cx)
-                    .on_click(cx.listener(|this, _, _, cx| this.zoom_by(1.0 / 1.25, cx))),
-            );
-            toolbar = toolbar.child(
-                Button::new("zoom-in")
-                    .icon(IconName::ZoomIn)
-                    .tooltip("Zoom in (+)")
-                    .ghost()
-                    .on_dark(cx)
-                    .on_click(cx.listener(|this, _, _, cx| this.zoom_by(1.25, cx))),
-            );
-            toolbar = toolbar.child(
-                Button::new("zoom-fit")
-                    .icon(IconName::Maximize)
-                    .tooltip("Fit (0)")
-                    .ghost()
-                    .on_dark(cx)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.reset_view();
-                        cx.notify();
-                    })),
-            );
-            toolbar = toolbar.child(
                 Button::new("toggle-info")
                     .icon(IconName::Info)
                     .tooltip("Info (i)")
@@ -173,6 +147,12 @@ impl PixoraApp {
             px((f32::from(viewport.width) - info_width).max(1.0)),
             px((f32::from(viewport.height) - chrome_height).max(1.0)),
         );
+        self.viewer_area = area_size;
+        let percent = (self.effective_zoom() * 100.0).clamp(1.0, 1000.0);
+        if (self.zoom_slider.read(cx).value().start() - percent).abs() > 0.5 {
+            self.zoom_slider
+                .update(cx, |slider, cx| slider.set_value(percent, window, cx));
+        }
         let fit = image_bounds(self.viewer_dimensions, area_size, self.zoom, &mut self.pan);
         let mut area = div().flex_1().relative().overflow_hidden();
 
@@ -237,13 +217,17 @@ impl PixoraApp {
                     MouseButton::Left,
                     cx.listener(|this, event: &gpui_kit::MouseDownEvent, _, cx| {
                         if event.click_count >= 2 {
-                            this.zoom = if this.zoom > 1.0 { 1.0 } else { 2.0 };
-                            if this.zoom == 1.0 {
+                            this.zoom = match this.zoom {
+                                Some(_) => None,
+                                None if this.effective_zoom() < 1.0 => Some(1.0),
+                                None => Some(2.0),
+                            };
+                            if this.zoom.is_none() {
                                 this.pan = point(px(0.0), px(0.0));
                             }
                             this.drag_from = None;
                             cx.notify();
-                        } else if this.zoom > 1.0 {
+                        } else if this.zoom.is_some() {
                             this.drag_from = Some(event.position);
                             cx.notify();
                         }
@@ -321,10 +305,10 @@ impl PixoraApp {
                         this.toggle_flag(Flag::Reject, window, cx);
                     })),
             );
+            strip = strip.child(div().flex_1());
             let n = self.frame_count();
             if n > 1 {
                 strip = strip
-                    .child(div().flex_1())
                     .child(
                         Button::new("frame-prev")
                             .icon(IconName::StepBack)
@@ -365,6 +349,42 @@ impl PixoraApp {
                             .child(format!("{} / {n}", self.frame + 1)),
                     );
             }
+            strip = strip
+                .child(
+                    Button::new("zoom-out")
+                        .icon(IconName::ZoomOut)
+                        .tooltip("Zoom out (-)")
+                        .ghost()
+                        .on_dark(cx)
+                        .on_click(cx.listener(|this, _, _, cx| this.zoom_by(1.0 / 1.25, cx))),
+                )
+                .child(Slider::new(&self.zoom_slider).horizontal().w(px(160.0)))
+                .child(
+                    Button::new("zoom-in")
+                        .icon(IconName::ZoomIn)
+                        .tooltip("Zoom in (+)")
+                        .ghost()
+                        .on_dark(cx)
+                        .on_click(cx.listener(|this, _, _, cx| this.zoom_by(1.25, cx))),
+                )
+                .child(
+                    div()
+                        .w(px(48.0))
+                        .text_color(rgb(0xa1a1aa))
+                        .text_size(px(12.0))
+                        .child(format!("{}%", percent.round() as u32)),
+                )
+                .child(
+                    Button::new("zoom-fit")
+                        .icon(IconName::Maximize)
+                        .tooltip("Fit (0)")
+                        .ghost()
+                        .on_dark(cx)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.reset_view();
+                            cx.notify();
+                        })),
+                );
             root = root.child(strip);
         }
 
@@ -658,6 +678,12 @@ impl PixoraApp {
                 if this.animation_path.as_deref() == Some(task_path.as_path()) {
                     this.frame = 0;
                     let animated = matches!(&result, Ok(frames) if frames.images.len() > 1);
+                    if let Ok(frames) = &result
+                        && let Some(first) = frames.images.first()
+                    {
+                        let size = first.size(0);
+                        this.viewer_dimensions = Some((size.width.0 as u32, size.height.0 as u32));
+                    }
                     this.animation = Some(result);
                     if animated && !cx.reduce_motion() {
                         this.play(cx);
@@ -669,12 +695,19 @@ impl PixoraApp {
         }));
     }
 
-    fn zoom_by(&mut self, factor: f32, cx: &mut Context<Self>) {
-        self.zoom = (self.zoom * factor).clamp(1.0, 8.0);
-        if self.zoom == 1.0 {
-            self.pan = point(px(0.0), px(0.0));
-        }
+    /// Current scale, resolving "fit" against the last rendered viewer area.
+    pub(super) fn effective_zoom(&self) -> f32 {
+        self.zoom
+            .unwrap_or_else(|| fit_scale(self.viewer_dimensions, self.viewer_area))
+    }
+
+    pub(super) fn set_zoom(&mut self, scale: f32, cx: &mut Context<Self>) {
+        self.zoom = Some(scale.clamp(MIN_ZOOM, MAX_ZOOM));
         cx.notify();
+    }
+
+    fn zoom_by(&mut self, factor: f32, cx: &mut Context<Self>) {
+        self.set_zoom(self.effective_zoom() * factor, cx);
     }
 
     pub(super) fn on_pick(&mut self, _: &Pick, window: &mut Window, cx: &mut Context<Self>) {
@@ -766,28 +799,37 @@ fn neighbor(visible: &[usize], current: usize, next: bool) -> Option<usize> {
     }
 }
 
+/// Zoom limits as absolute scales: 1% … 1000%.
+pub(super) const MIN_ZOOM: f32 = 0.01;
+pub(super) const MAX_ZOOM: f32 = 10.0;
+
+/// Scale that fits the photo in `area` without upscaling (the existing fit rule).
+fn fit_scale(dimensions: Option<(u32, u32)>, area: Size<Pixels>) -> f32 {
+    match dimensions {
+        Some((w, h)) if w > 0 && h > 0 => (f32::from(area.width) / w as f32)
+            .min(f32::from(area.height) / h as f32)
+            .min(1.0),
+        _ => 1.0,
+    }
+}
+
 /// Photo rectangle inside the viewer area. Clamps `pan` so a zoomed photo slides up to its edges
 /// but never past them, and an axis that fits inside the area stays centred (like Windows Photos).
 fn image_bounds(
     dimensions: Option<(u32, u32)>,
     area: Size<Pixels>,
-    zoom: f32,
+    zoom: Option<f32>,
     pan: &mut gpui_kit::Point<Pixels>,
 ) -> Bounds<Pixels> {
     let area_width = f32::from(area.width);
     let area_height = f32::from(area.height);
     let (width, height) = if let Some((image_width, image_height)) = dimensions {
-        let image_width = image_width as f32;
-        let image_height = image_height as f32;
-        let scale = (area_width / image_width)
-            .min(area_height / image_height)
-            .min(1.0);
-        (image_width * scale, image_height * scale)
+        let scale = zoom.unwrap_or_else(|| fit_scale(dimensions, area));
+        (image_width as f32 * scale, image_height as f32 * scale)
     } else {
-        (area_width, area_height)
+        let scale = zoom.unwrap_or(1.0);
+        (area_width * scale, area_height * scale)
     };
-    let width = width * zoom;
-    let height = height * zoom;
     let limit_x = ((width - area_width) / 2.0).max(0.0);
     let limit_y = ((height - area_height) / 2.0).max(0.0);
     pan.x = px(f32::from(pan.x).clamp(-limit_x, limit_x));
@@ -818,7 +860,7 @@ mod tests {
         let bounds = image_bounds(
             Some((100, 50)),
             size(px(1000.0), px(800.0)),
-            1.0,
+            None,
             &mut point(px(0.0), px(0.0)),
         );
         assert_eq!(f32::from(bounds.size.width), 100.0);
@@ -834,7 +876,7 @@ mod tests {
         let bounds = image_bounds(
             Some((1000, 500)),
             size(px(1000.0), px(800.0)),
-            2.0,
+            Some(2.0),
             &mut pan,
         );
         assert_eq!((f32::from(pan.x), f32::from(pan.y)), (500.0, -100.0));
@@ -846,10 +888,48 @@ mod tests {
         let bounds = image_bounds(
             Some((1000, 500)),
             size(px(1000.0), px(800.0)),
-            1.2,
+            Some(1.2),
             &mut pan,
         );
         assert_eq!(f32::from(pan.y), 0.0);
         assert_eq!(f32::from(bounds.origin.y), 100.0);
+    }
+
+    #[test]
+    fn image_bounds_uses_absolute_scale() {
+        let bounds = image_bounds(
+            Some((4000, 2000)),
+            size(px(1000.0), px(800.0)),
+            None,
+            &mut point(px(0.0), px(0.0)),
+        );
+        assert_eq!(
+            (f32::from(bounds.size.width), f32::from(bounds.size.height)),
+            (1000.0, 500.0)
+        );
+        let bounds = image_bounds(
+            Some((4000, 2000)),
+            size(px(1000.0), px(800.0)),
+            Some(1.0),
+            &mut point(px(0.0), px(0.0)),
+        );
+        assert_eq!(
+            (f32::from(bounds.size.width), f32::from(bounds.size.height)),
+            (4000.0, 2000.0)
+        );
+        let bounds = image_bounds(
+            Some((4000, 2000)),
+            size(px(1000.0), px(800.0)),
+            Some(0.1),
+            &mut point(px(0.0), px(0.0)),
+        );
+        assert_eq!(
+            (f32::from(bounds.size.width), f32::from(bounds.size.height)),
+            (400.0, 200.0)
+        );
+        assert_eq!(
+            (f32::from(bounds.origin.x), f32::from(bounds.origin.y)),
+            (300.0, 300.0)
+        );
     }
 }

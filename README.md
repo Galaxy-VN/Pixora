@@ -101,3 +101,5 @@ The version comes from `Cargo.toml`. To regenerate the app icon after changing t
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+Pixora's builds include [rawler](https://github.com/dnglab/dnglab) (LGPL-2.1) for camera RAW decoding; its source is available there, and Pixora can be rebuilt against a modified copy from this repository.

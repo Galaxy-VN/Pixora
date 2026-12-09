@@ -62,6 +62,23 @@ pub fn read_info(path: &Path) -> Result<PhotoInfo> {
         if let (Some(latitude), Some(longitude)) = (latitude, longitude) {
             rows.push(("GPS", format!("{latitude:.5}, {longitude:.5}")));
         }
+    } else if crate::scan::is_raw(path)
+        && let Some(raw) = crate::raw::metadata(path)
+    {
+        if let Some(taken) = raw.taken {
+            rows.push(("Taken", taken.replacen(':', "-", 2)));
+        }
+        let camera = [raw.make, raw.model]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !camera.is_empty() {
+            rows.push(("Camera", camera));
+        }
+        if let Some(lens) = raw.lens {
+            rows.push(("Lens", lens));
+        }
     }
 
     let mut histogram = [0; 64];

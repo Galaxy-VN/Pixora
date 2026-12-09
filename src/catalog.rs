@@ -72,6 +72,7 @@ pub fn format_label(path: &Path) -> String {
     match ext.as_str() {
         "jpg" | "jpeg" => "JPEG".into(),
         "tif" | "tiff" => "TIFF".into(),
+        "heic" | "heif" | "hif" => "HEIC".into(),
         _ => ext.to_uppercase(),
     }
 }
@@ -107,7 +108,7 @@ pub fn read_meta(path: &Path) -> PhotoMeta {
         return PhotoMeta::default();
     };
     let Ok(exif) = Reader::new().read_from_container(&mut BufReader::new(file)) else {
-        return PhotoMeta::default();
+        return raw_meta(path);
     };
     let year = exif
         .get_field(Tag::DateTimeOriginal, In::PRIMARY)
@@ -122,6 +123,21 @@ pub fn read_meta(path: &Path) -> PhotoMeta {
         lens: ascii(&exif, Tag::LensModel),
         year,
     }
+}
+
+fn raw_meta(path: &Path) -> PhotoMeta {
+    if !crate::scan::is_raw(path) {
+        return PhotoMeta::default();
+    }
+    crate::raw::metadata(path).map_or_else(PhotoMeta::default, |raw| PhotoMeta {
+        camera: camera_label(raw.make, raw.model),
+        lens: raw.lens,
+        year: raw.taken.and_then(|t| {
+            t.get(..4)
+                .filter(|y| y.parse::<u16>().is_ok())
+                .map(str::to_owned)
+        }),
+    })
 }
 
 pub fn value_of(c: Criterion, path: &Path, meta: Option<&PhotoMeta>) -> Option<String> {
@@ -272,6 +288,9 @@ mod tests {
         assert_eq!(format_label(Path::new("c.tif")), "TIFF");
         assert_eq!(format_label(Path::new("d.png")), "PNG");
         assert_eq!(format_label(Path::new("e.avif")), "AVIF");
+        assert_eq!(format_label(Path::new("f.HEIC")), "HEIC");
+        assert_eq!(format_label(Path::new("g.hif")), "HEIC");
+        assert_eq!(format_label(Path::new("h.cr3")), "CR3");
     }
 
     #[test]
