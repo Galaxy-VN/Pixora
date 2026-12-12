@@ -108,7 +108,7 @@ impl PixoraApp {
             );
             toolbar = toolbar.child(
                 Button::new("fullscreen")
-                    .icon(IconName::Maximize)
+                    .icon(IconName::Fullscreen)
                     .tooltip("Fullscreen (F11)")
                     .ghost()
                     .on_dark(cx)
