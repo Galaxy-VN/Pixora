@@ -154,6 +154,8 @@ impl PixoraApp {
             self.zoom_slider
                 .update(cx, |slider, cx| slider.set_value(percent, window, cx));
         }
+        // Thumb position on the logarithmic slider (1% … MAX_ZOOM).
+        let thumb_at = (percent.ln() / (MAX_ZOOM * 100.0).ln()).clamp(0.0, 1.0);
         // Never overwrite the box while the user is typing in it.
         let label = format!("{}%", percent.round() as u32);
         let input = self.zoom_input.read(cx);
@@ -234,7 +236,9 @@ impl PixoraApp {
                 )
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|this, event: &gpui_kit::MouseDownEvent, _, cx| {
+                    cx.listener(|this, event: &gpui_kit::MouseDownEvent, window, cx| {
+                        // Leaves the % box (its Blur applies or reverts the typed text).
+                        window.focus(&this.focus, cx);
                         if event.click_count >= 2 {
                             this.zoom = match this.zoom {
                                 Some(_) => None,
@@ -425,10 +429,54 @@ impl PixoraApp {
                         })),
                 )
                 .child(
-                    Slider::new(&self.zoom_slider)
-                        .horizontal()
+                    // The stock slider has a fixed 16 px thumb in the accent colour; draw our own
+                    // track and thumb and keep the stock slider on top, invisible, for input.
+                    div()
+                        .relative()
                         .w(px(80.0))
-                        .flex_none(),
+                        .h(px(24.0))
+                        .flex_none()
+                        .child(
+                            div()
+                                .absolute()
+                                .top(px(10.5))
+                                .left(px(0.0))
+                                .right(px(0.0))
+                                .h(px(3.0))
+                                .rounded_full()
+                                .bg(rgb(0x3f3f46)),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .top(px(10.5))
+                                .left(px(0.0))
+                                .w(relative(thumb_at))
+                                .h(px(3.0))
+                                .rounded_full()
+                                .bg(rgb(0xe4e4e7)),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .top(px(6.0))
+                                .left(relative(thumb_at))
+                                .ml(px(-6.0))
+                                .size(px(12.0))
+                                .p(px(2.0))
+                                .rounded_full()
+                                .bg(rgb(0xffffff))
+                                .child(div().size_full().rounded_full().bg(rgb(0x71717a))),
+                        )
+                        .child(
+                            Slider::new(&self.zoom_slider)
+                                .horizontal()
+                                .absolute()
+                                .top(px(0.0))
+                                .left(px(0.0))
+                                .size_full()
+                                .opacity(0.0),
+                        ),
                 )
                 .child(
                     Button::new("zoom-in")

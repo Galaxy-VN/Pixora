@@ -33,7 +33,7 @@
 ## Features
 
 - **Gallery**: browse a folder as a thumbnail grid, open subfolders, and filter by All, Picked, Rejected, Unflagged, or Duplicates. Format, Camera, Lens and Year filters combine with the flag filter.
-- **Viewer**: shows photos at native size without upscaling blur. Mouse-wheel zoom, a 1%–1000% zoom slider, drag to pan (the photo never slides past its own edges), fullscreen, and EXIF orientation support.
+- **Viewer**: shows photos at native size without upscaling blur. Mouse-wheel zoom anchored at the cursor (up to 800%), an editable zoom box with presets and a slider, a Fit percentage that follows the window size, drag to pan (the photo never slides past its own edges), fullscreen, and EXIF orientation support.
 - **Info panel**: file size, dimensions, camera, lens, exposure, ISO, GPS, and a brightness histogram.
 - **Culling**: pick (`P`), reject (`X`), and rate 1–5 stars, then move every rejected photo into a `_rejected` subfolder in one click. Ctrl+click, Shift+click, or Ctrl+A selects several photos for batch culling, conversion, metadata removal or recycling.
 - **Remove metadata**: writes a `name_clean.ext` copy without EXIF, GPS, XMP, IPTC or comments. JPEG, PNG and WebP keep their pixels unless an EXIF rotation has to be baked in.
