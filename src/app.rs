@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::slider::{SliderEvent, SliderScale, SliderState};
 use gpui_kit::component::{WindowExt, notification::Notification};
 use gpui_kit::{
@@ -133,6 +134,8 @@ pub struct PixoraApp {
     pub(super) viewer_area: Size<Pixels>,
     pub(super) zoom_slider: Entity<SliderState>,
     _zoom_subscription: Subscription,
+    pub(super) zoom_input: Entity<InputState>,
+    _zoom_input_subscription: Subscription,
     pub(super) pan: Point<Pixels>,
     pub(super) drag_from: Option<Point<Pixels>>,
     pub(super) viewer_cache: Entity<RetainAllImageCache>,
@@ -171,7 +174,7 @@ impl PixoraApp {
         let zoom_slider = cx.new(|_| {
             SliderState::new()
                 .min(1.0)
-                .max(1000.0)
+                .max(800.0)
                 .step(1.0)
                 .scale(SliderScale::Logarithmic)
                 .default_value(100.0)
@@ -185,6 +188,23 @@ impl PixoraApp {
                     this.set_zoom(value.start() / 100.0, cx);
                     window.focus(&this.focus, cx);
                 }
+            },
+        );
+        let zoom_input = cx.new(|cx| InputState::new(window, cx).default_value("100%"));
+        let zoom_input_subscription = cx.subscribe_in(
+            &zoom_input,
+            window,
+            |this, input, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => {
+                    let text = input.read(cx).value();
+                    this.apply_zoom_text(&text, cx);
+                    window.focus(&this.focus, cx); // hand keys back to the viewer
+                }
+                InputEvent::Blur => {
+                    let text = input.read(cx).value();
+                    this.apply_zoom_text(&text, cx);
+                }
+                _ => {}
             },
         );
         let mut app = Self {
@@ -241,6 +261,8 @@ impl PixoraApp {
             duplicate_task: None,
             zoom_slider,
             _zoom_subscription: zoom_subscription,
+            zoom_input,
+            _zoom_input_subscription: zoom_input_subscription,
         };
 
         if let Some(path) = start {

@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use super::app::{BAR_TINT, DarkButtonExt, PixoraApp, SURFACE_TINT, Screen};
-use super::gallery::{convert_submenu, path_items, strip_item};
+use super::gallery::{app_item, convert_submenu, path_items, strip_item};
 use super::marks::Flag;
 use super::scan::is_editable;
 use super::scan::is_frame_source;
@@ -13,6 +13,7 @@ use crate::{
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::DropdownMenu;
 use gpui_kit::component::slider::Slider;
 use gpui_kit::component::{Disableable, Selectable};
@@ -148,10 +149,17 @@ impl PixoraApp {
             px((f32::from(viewport.height) - chrome_height).max(1.0)),
         );
         self.viewer_area = area_size;
-        let percent = (self.effective_zoom() * 100.0).clamp(1.0, 1000.0);
+        let percent = (self.effective_zoom() * 100.0).clamp(1.0, MAX_ZOOM * 100.0);
         if (self.zoom_slider.read(cx).value().start() - percent).abs() > 0.5 {
             self.zoom_slider
                 .update(cx, |slider, cx| slider.set_value(percent, window, cx));
+        }
+        // Never overwrite the box while the user is typing in it.
+        let label = format!("{}%", percent.round() as u32);
+        let input = self.zoom_input.read(cx);
+        if !input.focus_handle(cx).is_focused(window) && input.value() != label.as_str() {
+            self.zoom_input
+                .update(cx, |input, cx| input.set_value(label, window, cx));
         }
         let fit = image_bounds(self.viewer_dimensions, area_size, self.zoom, &mut self.pan);
         let mut area = div().flex_1().relative().overflow_hidden();
@@ -198,6 +206,11 @@ impl PixoraApp {
             );
         }
 
+        // Wheel anchor: cursor offset from the area centre (the area sits below the toolbar,
+        // left of the info panel).
+        let area_top = if self.fullscreen { 0.0 } else { 44.0 };
+        let half_width = f32::from(area_size.width) / 2.0;
+        let half_height = f32::from(area_size.height) / 2.0;
         area = area.child(
             div()
                 .absolute()
@@ -349,6 +362,8 @@ impl PixoraApp {
                             .child(format!("{} / {n}", self.frame + 1)),
                     );
             }
+            let view = cx.entity();
+            let current = percent.round() as u32;
             strip = strip
                 .child(
                     Button::new("zoom-out")
@@ -356,7 +371,9 @@ impl PixoraApp {
                         .tooltip("Zoom out (-)")
                         .ghost()
                         .on_dark(cx)
-                        .on_click(cx.listener(|this, _, _, cx| this.zoom_by(1.0 / 1.25, cx))),
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.zoom_out(1.25, point(px(0.0), px(0.0)), cx)
+                        })),
                 )
                 .child(Slider::new(&self.zoom_slider).horizontal().w(px(160.0)))
                 .child(
@@ -365,24 +382,8 @@ impl PixoraApp {
                         .tooltip("Zoom in (+)")
                         .ghost()
                         .on_dark(cx)
-                        .on_click(cx.listener(|this, _, _, cx| this.zoom_by(1.25, cx))),
-                )
-                .child(
-                    div()
-                        .w(px(48.0))
-                        .text_color(rgb(0xa1a1aa))
-                        .text_size(px(12.0))
-                        .child(format!("{}%", percent.round() as u32)),
-                )
-                .child(
-                    Button::new("zoom-fit")
-                        .icon(IconName::Maximize)
-                        .tooltip("Fit (0)")
-                        .ghost()
-                        .on_dark(cx)
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.reset_view();
-                            cx.notify();
+                            this.zoom_in(1.25, point(px(0.0), px(0.0)), cx)
                         })),
                 );
             root = root.child(strip);
@@ -546,11 +547,11 @@ impl PixoraApp {
     }
 
     pub(super) fn on_zoom_in(&mut self, _: &ZoomIn, _: &mut Window, cx: &mut Context<Self>) {
-        self.zoom_by(1.25, cx);
+        self.zoom_in(1.25, point(px(0.0), px(0.0)), cx);
     }
 
     pub(super) fn on_zoom_out(&mut self, _: &ZoomOut, _: &mut Window, cx: &mut Context<Self>) {
-        self.zoom_by(1.0 / 1.25, cx);
+        self.zoom_out(1.25, point(px(0.0), px(0.0)), cx);
     }
 
     pub(super) fn on_zoom_fit(&mut self, _: &ZoomFit, _: &mut Window, cx: &mut Context<Self>) {
@@ -701,13 +702,19 @@ impl PixoraApp {
             .unwrap_or_else(|| fit_scale(self.viewer_dimensions, self.viewer_area))
     }
 
+    /// Slider, preset and typed values: a plain clamp, the only path below the fit scale.
     pub(super) fn set_zoom(&mut self, scale: f32, cx: &mut Context<Self>) {
         self.zoom = Some(scale.clamp(MIN_ZOOM, MAX_ZOOM));
         cx.notify();
     }
 
-    fn zoom_by(&mut self, factor: f32, cx: &mut Context<Self>) {
-        self.set_zoom(self.effective_zoom() * factor, cx);
+    /// Applies a typed zoom ("150", "150%", " 37.5 % "); anything unparsable is ignored and the
+    /// box re-syncs to the real zoom on the next render.
+    pub(super) fn apply_zoom_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        match parse_percent(text) {
+            Some(percent) => self.set_zoom(percent / 100.0, cx),
+            None => cx.notify(),
+        }
     }
 
     pub(super) fn on_pick(&mut self, _: &Pick, window: &mut Window, cx: &mut Context<Self>) {
@@ -799,9 +806,12 @@ fn neighbor(visible: &[usize], current: usize, next: bool) -> Option<usize> {
     }
 }
 
-/// Zoom limits as absolute scales: 1% … 1000%.
+/// Zoom limits as absolute scales: 1% … 800%.
 pub(super) const MIN_ZOOM: f32 = 0.01;
-pub(super) const MAX_ZOOM: f32 = 10.0;
+pub(super) const MAX_ZOOM: f32 = 8.0;
+
+/// Presets of the % dropdown, high to low.
+const ZOOM_PRESETS: [u32; 12] = [800, 700, 600, 500, 400, 300, 200, 100, 75, 50, 25, 10];
 
 /// Scale that fits the photo in `area` without upscaling (the existing fit rule).
 fn fit_scale(dimensions: Option<(u32, u32)>, area: Size<Pixels>) -> f32 {
@@ -811,6 +821,27 @@ fn fit_scale(dimensions: Option<(u32, u32)>, area: Size<Pixels>) -> f32 {
             .min(1.0),
         _ => 1.0,
     }
+}
+
+/// One zoom-out step (wheel, `-` button/key): never below fit. Scales already at or under fit
+/// (reachable only via slider, preset or typed value) stay put.
+fn zoom_out_step(current: f32, fit: f32, factor: f32) -> Option<f32> {
+    (current > fit).then(|| (current / factor).max(fit))
+}
+
+/// Pan (one axis, offset of the photo centre from the area centre) that keeps the photo point
+/// under `anchor` (cursor offset from the area centre) fixed when the scale changes by `ratio`.
+fn anchored_pan(pan: f32, anchor: f32, ratio: f32) -> f32 {
+    anchor - (anchor - pan) * ratio
+}
+
+fn parse_percent(text: &str) -> Option<f32> {
+    text.trim()
+        .trim_end_matches('%')
+        .trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|p| p.is_finite() && *p > 0.0)
 }
 
 /// Photo rectangle inside the viewer area. Clamps `pan` so a zoomed photo slides up to its edges
@@ -846,6 +877,29 @@ fn image_bounds(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zoom_out_stops_at_fit() {
+        assert_eq!(zoom_out_step(2.0, 0.5, 1.25), Some(1.6));
+        assert_eq!(zoom_out_step(0.55, 0.5, 1.25), Some(0.5));
+        assert_eq!(zoom_out_step(0.5, 0.5, 1.1), None);
+        assert_eq!(zoom_out_step(0.05, 0.5, 1.1), None);
+    }
+
+    #[test]
+    fn anchored_pan_keeps_cursor_point_fixed() {
+        assert_eq!(anchored_pan(0.0, 100.0, 2.0), -100.0);
+        assert_eq!(anchored_pan(30.0, 0.0, 2.0), 60.0);
+    }
+
+    #[test]
+    fn parse_percent_accepts_plain_and_suffixed() {
+        assert_eq!(parse_percent("150"), Some(150.0));
+        assert_eq!(parse_percent(" 37.5 % "), Some(37.5));
+        for bad in ["abc", "0", "-5", "inf"] {
+            assert_eq!(parse_percent(bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn neighbor_follows_visible_order() {

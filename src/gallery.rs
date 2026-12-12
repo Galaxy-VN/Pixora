@@ -52,7 +52,7 @@ fn toggle_flag(mark: &mut Mark, flag: Flag) {
 }
 
 /// A menu item that runs `f` on the app; the menu builder re-runs on every open, so this stays cheap.
-fn app_item(
+pub(super) fn app_item(
     label: impl Into<SharedString>,
     view: &Entity<PixoraApp>,
     window: &mut Window,
