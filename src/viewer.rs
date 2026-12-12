@@ -18,9 +18,9 @@ use gpui_kit::component::menu::DropdownMenu;
 use gpui_kit::component::slider::Slider;
 use gpui_kit::component::{Disableable, Selectable};
 use gpui_kit::{
-    Anchor, AppContext, Bounds, Context, Div, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, Pixels, Size, Styled, StyledImage, Window, div, image_cache, img, point, px,
-    relative, rgb, rgba, size,
+    Anchor, AppContext, Bounds, Context, Div, Focusable, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, Pixels, Point, Size, Styled, StyledImage, Window, div, image_cache,
+    img, point, px, relative, rgb, rgba, size,
 };
 
 impl PixoraApp {
@@ -218,14 +218,20 @@ impl PixoraApp {
                 .top(px(0.0))
                 .size_full()
                 .occlude()
-                .on_scroll(cx.listener(|this, event: &gpui_kit::ScrollEvent, _, cx| {
-                    let delta = f32::from(event.delta.pixel_delta(px(16.0)).y);
-                    if delta > 0.0 {
-                        this.zoom_by(1.1, cx);
-                    } else if delta < 0.0 {
-                        this.zoom_by(1.0 / 1.1, cx);
-                    }
-                }))
+                .on_scroll(
+                    cx.listener(move |this, event: &gpui_kit::ScrollEvent, _, cx| {
+                        let delta = f32::from(event.delta.pixel_delta(px(16.0)).y);
+                        let anchor = point(
+                            event.position.x - px(half_width),
+                            event.position.y - px(area_top + half_height),
+                        );
+                        if delta > 0.0 {
+                            this.zoom_in(1.1, anchor, cx);
+                        } else if delta < 0.0 {
+                            this.zoom_out(1.1, anchor, cx);
+                        }
+                    }),
+                )
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, event: &gpui_kit::MouseDownEvent, _, cx| {
@@ -366,6 +372,49 @@ impl PixoraApp {
             let current = percent.round() as u32;
             strip = strip
                 .child(
+                    Button::new("zoom-fit")
+                        .icon(IconName::Maximize)
+                        .tooltip("Fit (0)")
+                        .ghost()
+                        .on_dark(cx)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.reset_view();
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Input::new(&self.zoom_input)
+                        .w(px(92.0))
+                        .text_color(rgb(0xe4e4e7))
+                        .text_size(px(13.0))
+                        .suffix(
+                            Button::new("zoom-presets")
+                                .icon(IconName::ChevronDown)
+                                .ghost()
+                                .on_dark(cx)
+                                .dropdown_menu_with_anchor(
+                                    Anchor::BottomLeft,
+                                    move |mut menu, window, _| {
+                                        for preset in ZOOM_PRESETS {
+                                            menu = menu.item(
+                                                app_item(
+                                                    format!("{preset}%"),
+                                                    &view,
+                                                    window,
+                                                    move |this, window, cx| {
+                                                        this.set_zoom(preset as f32 / 100.0, cx);
+                                                        window.focus(&this.focus, cx);
+                                                    },
+                                                )
+                                                .checked(current == preset),
+                                            );
+                                        }
+                                        menu
+                                    },
+                                ),
+                        ),
+                )
+                .child(
                     Button::new("zoom-out")
                         .icon(IconName::ZoomOut)
                         .tooltip("Zoom out (-)")
@@ -375,7 +424,12 @@ impl PixoraApp {
                             this.zoom_out(1.25, point(px(0.0), px(0.0)), cx)
                         })),
                 )
-                .child(Slider::new(&self.zoom_slider).horizontal().w(px(160.0)))
+                .child(
+                    Slider::new(&self.zoom_slider)
+                        .horizontal()
+                        .w(px(80.0))
+                        .flex_none(),
+                )
                 .child(
                     Button::new("zoom-in")
                         .icon(IconName::ZoomIn)
@@ -715,6 +769,44 @@ impl PixoraApp {
             Some(percent) => self.set_zoom(percent / 100.0, cx),
             None => cx.notify(),
         }
+    }
+
+    fn zoom_in(&mut self, factor: f32, anchor: Point<Pixels>, cx: &mut Context<Self>) {
+        self.zoom_to(self.effective_zoom() * factor, anchor, cx);
+    }
+
+    fn zoom_out(&mut self, factor: f32, anchor: Point<Pixels>, cx: &mut Context<Self>) {
+        let fit = fit_scale(self.viewer_dimensions, self.viewer_area);
+        match zoom_out_step(self.effective_zoom(), fit, factor) {
+            Some(next) if next > fit => self.zoom_to(next, anchor, cx),
+            Some(_) => {
+                // Reached fit: back to fit mode with the photo centred.
+                self.reset_view();
+                cx.notify();
+            }
+            None => {}
+        }
+    }
+
+    /// Sets an absolute scale, keeping the photo point under `anchor` (offset from the area
+    /// centre) fixed. `image_bounds` re-clamps the pan on the next render.
+    fn zoom_to(&mut self, scale: f32, anchor: Point<Pixels>, cx: &mut Context<Self>) {
+        let next = scale.clamp(MIN_ZOOM, MAX_ZOOM);
+        let ratio = next / self.effective_zoom();
+        self.pan = point(
+            px(anchored_pan(
+                f32::from(self.pan.x),
+                f32::from(anchor.x),
+                ratio,
+            )),
+            px(anchored_pan(
+                f32::from(self.pan.y),
+                f32::from(anchor.y),
+                ratio,
+            )),
+        );
+        self.zoom = Some(next);
+        cx.notify();
     }
 
     pub(super) fn on_pick(&mut self, _: &Pick, window: &mut Window, cx: &mut Context<Self>) {
