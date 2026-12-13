@@ -16,6 +16,7 @@ mod scan;
 mod shell_queue;
 mod thumbs;
 mod viewer;
+mod wallpaper;
 
 use app::PixoraApp;
 use std::path::{Path, PathBuf};

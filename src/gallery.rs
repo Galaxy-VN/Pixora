@@ -170,6 +170,21 @@ pub(super) fn strip_item(
     .disabled(disabled)
 }
 
+/// "Set as desktop background" for one photo.
+pub(super) fn wallpaper_item(
+    view: &Entity<PixoraApp>,
+    window: &mut Window,
+    path: &Path,
+) -> PopupMenuItem {
+    path_item(
+        "Set as desktop background",
+        view,
+        window,
+        path,
+        |this, p, _, cx| this.set_wallpaper(p.to_path_buf(), cx),
+    )
+}
+
 /// Context menu of a tile inside a multi-selection: acts on every selected photo.
 fn batch_menu(
     menu: PopupMenu,
@@ -1080,7 +1095,10 @@ impl PixoraApp {
                             .separator();
                         let paths = std::slice::from_ref(&menu_path);
                         let menu = convert_submenu(menu, &menu_view, paths, window, cx);
-                        let menu = menu.item(strip_item(&menu_view, window, paths)).separator();
+                        let menu = menu
+                            .item(strip_item(&menu_view, window, paths))
+                            .item(wallpaper_item(&menu_view, window, &menu_path))
+                            .separator();
                         path_items(menu, &menu_path).separator().item(path_item(
                             "Move to Recycle Bin…",
                             &menu_view,

@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use super::app::{BAR_TINT, DarkButtonExt, PixoraApp, SURFACE_TINT, Screen};
-use super::gallery::{app_item, convert_submenu, path_items, strip_item};
+use super::gallery::{app_item, convert_submenu, path_items, strip_item, wallpaper_item};
 use super::marks::Flag;
 use super::scan::is_editable;
 use super::scan::is_frame_source;
@@ -130,7 +130,8 @@ impl PixoraApp {
                         if let Some(path) = &menu_path {
                             let paths = std::slice::from_ref(path);
                             menu = convert_submenu(menu, &view, paths, window, cx);
-                            menu = menu.item(strip_item(&view, window, paths)).separator();
+                            menu = menu.item(strip_item(&view, window, paths));
+                            menu = menu.item(wallpaper_item(&view, window, path)).separator();
                             menu = path_items(menu, path).separator();
                         }
                         menu.menu("Refresh", Box::new(Refresh))

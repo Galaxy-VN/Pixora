@@ -762,6 +762,26 @@ impl PixoraApp {
         }));
     }
 
+    /// Renders `path` to the desktop background off the UI thread and reports the result.
+    pub(super) fn set_wallpaper(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { crate::wallpaper::set(&path) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.notify(match result {
+                    Ok(()) => Notification::success("Desktop background updated"),
+                    Err(error) => {
+                        Notification::error(format!("Could not set desktop background: {error:#}"))
+                    }
+                });
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// Rejects every duplicate except the best copy of each group (Picked copies are always kept).
     pub(super) fn reject_duplicates(&mut self, cx: &mut Context<Self>) {
         let present: HashSet<&PathBuf> = self.images.iter().collect();
