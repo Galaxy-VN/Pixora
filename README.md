@@ -16,6 +16,7 @@
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D4?style=flat-square" alt="Platform: Windows 10 | 11">
   <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/built%20with-Rust-000000?style=flat-square&logo=rust&logoColor=white" alt="Built with Rust"></a>
   <a href="https://www.gpui.rs"><img src="https://img.shields.io/badge/UI-GPUI-27272a?style=flat-square" alt="UI: GPUI"></a>
+  <a href="https://github.com/zed-industries/awesome-gpui"><img src="https://img.shields.io/badge/listed%20in-awesome--gpui-27272a?style=flat-square" alt="Listed in awesome-gpui"></a>
 </p>
 
 <p align="center">
