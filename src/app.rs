@@ -408,6 +408,21 @@ impl PixoraApp {
         self.visible = visible;
     }
 
+    /// Re-filters after the user changed a filter; hidden photos leave the selection so batch
+    /// actions only touch what is on screen.
+    pub(super) fn apply_filters(&mut self) {
+        self.recompute_visible();
+        let shown: HashSet<&PathBuf> = self.visible.iter().map(|&i| &self.images[i]).collect();
+        self.selected.retain(|path| shown.contains(path));
+        if self
+            .select_anchor
+            .as_ref()
+            .is_some_and(|anchor| !shown.contains(anchor))
+        {
+            self.select_anchor = None;
+        }
+    }
+
     pub fn choose_folder(&mut self, cx: &mut Context<Self>) {
         let receiver = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
             files: false,
@@ -765,20 +780,8 @@ impl PixoraApp {
             .collect();
         let mut rejected = 0;
         'groups: for group in groups {
-            let picked: Vec<&PathBuf> = group
-                .iter()
-                .filter(|path| self.marks.get(path).flag == Flag::Pick)
-                .collect();
-            let keep = if picked.is_empty() {
-                group.iter().take(1).collect()
-            } else {
-                picked
-            };
-            for path in &group {
+            for path in duplicates_to_reject(&group, |path| self.marks.get(path).flag) {
                 let mut mark = self.marks.get(path);
-                if keep.contains(&path) || mark.flag == Flag::Reject {
-                    continue;
-                }
                 mark.flag = Flag::Reject;
                 if let Err(error) = self.marks.set(path, mark) {
                     self.notify(Notification::error(format!(
@@ -847,7 +850,10 @@ impl PixoraApp {
             this.update(cx, |this, cx| {
                 let mut added = false;
                 for out in &saved {
-                    if is_image(out) && this.folder.as_deref() == out.parent() {
+                    if is_image(out)
+                        && this.folder.as_deref() == out.parent()
+                        && !this.images.contains(out)
+                    {
                         this.images.push(out.clone());
                         added = true;
                     }
@@ -1007,6 +1013,21 @@ pub(super) fn display_path(path: &Path) -> String {
     text.strip_prefix("\\\\?\\").unwrap_or(&text).to_owned()
 }
 
+/// Copies of one duplicate group (largest first) to reject. Picked copies are kept; with none
+/// picked, the largest copy that is not already rejected is kept. Rejected copies are left alone.
+fn duplicates_to_reject(group: &[PathBuf], flag: impl Fn(&Path) -> Flag) -> Vec<&PathBuf> {
+    let any_picked = group.iter().any(|path| flag(path) == Flag::Pick);
+    let keep = if any_picked {
+        None
+    } else {
+        group.iter().find(|path| flag(path) != Flag::Reject)
+    };
+    group
+        .iter()
+        .filter(|path| !matches!(flag(path), Flag::Pick | Flag::Reject) && Some(*path) != keep)
+        .collect()
+}
+
 /// Visible index to show after `removed` disappears from `images`, already shifted for the removal.
 fn successor_after_removal(visible: &[usize], removed: usize) -> Option<usize> {
     visible
@@ -1072,7 +1093,7 @@ impl Render for PixoraApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{display_path, successor_after_removal};
+    use super::{display_path, duplicates_to_reject, successor_after_removal};
     use std::path::Path;
 
     #[test]
@@ -1092,5 +1113,27 @@ mod tests {
         assert_eq!(successor_after_removal(&[0, 2, 5], 2), Some(4));
         assert_eq!(successor_after_removal(&[0, 2, 5], 5), Some(2));
         assert_eq!(successor_after_removal(&[3], 3), None);
+    }
+
+    #[test]
+    fn duplicates_to_reject_keeps_best_unrejected_or_picked() {
+        use crate::marks::Flag;
+        use std::path::PathBuf;
+        let group = ["big", "mid", "small"].map(PathBuf::from);
+        let names = |flags: [Flag; 3]| -> Vec<&str> {
+            duplicates_to_reject(&group, |path| match path.to_str() {
+                Some("big") => flags[0],
+                Some("mid") => flags[1],
+                _ => flags[2],
+            })
+            .into_iter()
+            .filter_map(|path| path.to_str())
+            .collect()
+        };
+        let none = Flag::None;
+        assert_eq!(names([none, none, none]), ["mid", "small"]);
+        assert_eq!(names([Flag::Reject, none, none]), ["small"]);
+        assert_eq!(names([none, none, Flag::Pick]), ["big", "mid"]);
+        assert_eq!(names([Flag::Reject; 3]), Vec::<&str>::new());
     }
 }

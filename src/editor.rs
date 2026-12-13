@@ -36,6 +36,7 @@ impl PixoraApp {
         if !is_editable(&path) {
             return;
         }
+        self.pause();
         self.editor_generation = self.editor_generation.wrapping_add(1);
         let generation = self.editor_generation;
         self.screen = Screen::Editor(EditSession {
@@ -290,8 +291,12 @@ impl PixoraApp {
                             return;
                         };
                         if let Some((start, end)) = session.drag.take() {
-                            session.transform.crop = crop_from_points(start, end, fit)
-                                .filter(|crop| crop[2] >= 0.01 && crop[3] >= 0.01);
+                            // A click or a sub-1% drag keeps the current crop; Reset clears it.
+                            if let Some(crop) = crop_from_points(start, end, fit)
+                                .filter(|crop| crop[2] >= 0.01 && crop[3] >= 0.01)
+                            {
+                                session.transform.crop = Some(crop);
+                            }
                             cx.notify();
                         }
                     }),

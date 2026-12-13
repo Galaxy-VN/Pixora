@@ -231,7 +231,7 @@ fn criterion_submenu(
         let sub = sub.item(
             app_item("Any", &view, window, move |this, _, cx| {
                 this.meta_filter.set(c, None);
-                this.recompute_visible();
+                this.apply_filters();
                 cx.notify();
             })
             .checked(current.is_none()),
@@ -252,7 +252,7 @@ fn criterion_submenu(
                     window,
                     move |this, _, cx| {
                         this.meta_filter.set(c, Some(chosen.clone()));
-                        this.recompute_visible();
+                        this.apply_filters();
                         cx.notify();
                     },
                 )
@@ -376,7 +376,7 @@ impl PixoraApp {
                                     if filter == Filter::Duplicates {
                                         this.ensure_duplicates(cx);
                                     }
-                                    this.recompute_visible();
+                                    this.apply_filters();
                                     cx.notify();
                                 })
                                 .checked(filters[active].0 == filter),
@@ -392,7 +392,7 @@ impl PixoraApp {
                     menu.item(
                         app_item("Clear filters", &filter_view, window, |this, _, cx| {
                             this.meta_filter = MetaFilter::default();
-                            this.recompute_visible();
+                            this.apply_filters();
                             cx.notify();
                         })
                         .disabled(meta_active == 0),

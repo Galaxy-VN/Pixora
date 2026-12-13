@@ -127,6 +127,8 @@ fn register_shell_menu(classes: &RegKey, executable: &str) -> Result<()> {
         verb.set_value("Icon", &format!("{executable},0"))?;
         // An empty SubCommands makes Explorer read the nested `shell` key as a cascade.
         verb.set_value("SubCommands", &"")?;
+        // Static verbs vanish above 15 selected files unless they opt in to a larger multi-select.
+        verb.set_value("MultiSelectModel", &"Player")?;
 
         let sample = PathBuf::from(format!("x.{extension}"));
         for (key, target) in SHELL_CONVERT {
@@ -135,6 +137,7 @@ fn register_shell_menu(classes: &RegKey, executable: &str) -> Result<()> {
             }
             let (item, _) = classes.create_subkey(format!("{base}\\shell\\{key}"))?;
             item.set_value("MUIVerb", &format!("Convert to {}", target.label()))?;
+            item.set_value("MultiSelectModel", &"Player")?;
             let (command, _) = item.create_subkey("command")?;
             command.set_value(
                 "",
@@ -144,6 +147,7 @@ fn register_shell_menu(classes: &RegKey, executable: &str) -> Result<()> {
         if can_strip(&sample) {
             let (item, _) = classes.create_subkey(format!("{base}\\shell\\7strip"))?;
             item.set_value("MUIVerb", &"Remove metadata")?;
+            item.set_value("MultiSelectModel", &"Player")?;
             // ECF_SEPARATORBEFORE
             item.set_value("CommandFlags", &0x20u32)?;
             let (command, _) = item.create_subkey("command")?;

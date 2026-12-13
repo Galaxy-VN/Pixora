@@ -42,12 +42,12 @@ fn backup_corrupt(file: &Path) -> io::Result<PathBuf> {
     }
     unreachable!("an unused backup suffix always exists")
 }
-struct StoreLock {
+pub(crate) struct StoreLock {
     file: File,
 }
 
 impl StoreLock {
-    fn acquire(path: &Path) -> io::Result<Self> {
+    pub(crate) fn acquire(path: &Path) -> io::Result<Self> {
         if let Some(parent) = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
@@ -59,7 +59,7 @@ impl StoreLock {
             .write(true)
             .create(true)
             .truncate(false)
-            .open(path.with_extension("json.lock"))?;
+            .open(path)?;
         let mut overlapped = windows_sys::Win32::System::IO::OVERLAPPED::default();
         // SAFETY: the handle remains open and the overlapped structure lives for the call.
         let locked = unsafe {
@@ -141,7 +141,7 @@ impl Marks {
     }
 
     pub fn set(&mut self, path: &Path, mark: Mark) -> io::Result<()> {
-        let _lock = StoreLock::acquire(&self.path)?;
+        let _lock = StoreLock::acquire(&self.path.with_extension("json.lock"))?;
         self.reload_latest()?;
         let committed = self.map.clone();
         let key = path_key(path);
@@ -158,7 +158,7 @@ impl Marks {
     }
 
     pub fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
-        let _lock = StoreLock::acquire(&self.path)?;
+        let _lock = StoreLock::acquire(&self.path.with_extension("json.lock"))?;
         self.reload_latest()?;
         let committed = self.map.clone();
         let Some(mark) = self.map.remove(&path_key(from)) else {

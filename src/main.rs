@@ -13,6 +13,7 @@ mod raw;
 #[cfg(windows)]
 mod register;
 mod scan;
+mod shell_queue;
 mod thumbs;
 mod viewer;
 
@@ -64,22 +65,26 @@ fn main() {
         let target = args
             .get(i + 1)
             .and_then(|t| conversion::Target::from_ext(&t.to_string_lossy()));
-        let file = args.get(i + 2).map(PathBuf::from);
-        let result = match (target, &file) {
-            (Some(target), Some(file)) => conversion::convert(file, target, 100).map(drop),
-            _ => Err(anyhow::anyhow!(
-                "Usage: pixora --convert png|jpg|webp|gif|ico|pdf <file>"
-            )),
-        };
-        finish_shell_command(result, "convert", file.as_deref());
+        match (target, args.get(i + 2).map(PathBuf::from)) {
+            (Some(target), Some(file)) => run_shell_command(
+                &format!("convert-{}", target.ext()),
+                "convert",
+                file,
+                move |path| conversion::convert(path, target, 100),
+            ),
+            _ => usage_error("Usage: pixora --convert png|jpg|webp|gif|ico|pdf <file>"),
+        }
     }
     if let Some(i) = args.iter().position(|arg| arg == "--strip-metadata") {
-        let file = args.get(i + 1).map(PathBuf::from);
-        let result = match &file {
-            Some(file) => metadata::strip_metadata(file).map(drop),
-            None => Err(anyhow::anyhow!("Usage: pixora --strip-metadata <file>")),
-        };
-        finish_shell_command(result, "remove metadata from", file.as_deref());
+        match args.get(i + 1).map(PathBuf::from) {
+            Some(file) => run_shell_command(
+                "strip-metadata",
+                "remove metadata from",
+                file,
+                metadata::strip_metadata,
+            ),
+            None => usage_error("Usage: pixora --strip-metadata <file>"),
+        }
     }
     if args.iter().any(|arg| arg == "--register") {
         attach_console();
@@ -185,17 +190,80 @@ fn attach_console() {
     }
 }
 
-/// Explorer menu commands run without a window; only failures are shown.
-fn finish_shell_command(result: anyhow::Result<()>, verb: &str, file: Option<&Path>) -> ! {
-    if let Err(error) = result {
-        let name = file
-            .and_then(Path::file_name)
-            .unwrap_or_default()
-            .to_string_lossy();
-        show_error(&format!("Pixora could not {verb} \"{name}\": {error:#}"));
-        std::process::exit(1);
+/// Explorer menu commands run without a window. Explorer starts one process per selected file;
+/// they share a queue so one process does the work and shows at most one dialog, for failures only.
+fn run_shell_command(
+    command: &str,
+    verb: &str,
+    file: PathBuf,
+    work: impl Fn(&Path) -> anyhow::Result<PathBuf>,
+) -> ! {
+    let dir = marks::store_path()
+        .parent()
+        .map_or_else(std::env::temp_dir, Path::to_path_buf);
+    let queue = shell_queue::Queue::new(&dir, command);
+    let mut total = 0usize;
+    let mut failures: Vec<(String, String)> = Vec::new();
+    let mut queue_error = None;
+    let mut run = |path: &Path| {
+        total += 1;
+        if let Err(error) = work(path) {
+            let name = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            failures.push((name, format!("{error:#}")));
+        }
+    };
+    match std::fs::create_dir_all(&dir).and_then(|()| queue.enqueue(&file)) {
+        // Another Pixora process is leading and will handle this file.
+        Ok(None) => std::process::exit(0),
+        Ok(Some(mut leader)) => loop {
+            std::thread::sleep(shell_queue::QUIET);
+            match leader.take() {
+                Ok(files) if files.is_empty() => break,
+                Ok(files) => files.iter().for_each(|path| run(path)),
+                Err(error) => {
+                    queue_error = Some(error.to_string());
+                    break;
+                }
+            }
+        },
+        // No usable queue (e.g. LOCALAPPDATA not writable): handle just this file.
+        Err(_) => run(&file),
     }
-    std::process::exit(0);
+    if let Some(error) = queue_error {
+        failures.push(("Explorer queue".to_owned(), error));
+    }
+    if failures.is_empty() {
+        std::process::exit(0);
+    }
+    show_error(&failure_summary(verb, total, &failures));
+    std::process::exit(1);
+}
+
+/// One file: the 0.4.0 wording. Several: a count plus the first 10 failures.
+fn failure_summary(verb: &str, total: usize, failures: &[(String, String)]) -> String {
+    if let ([(name, error)], 1) = (failures, total) {
+        return format!("Pixora could not {verb} \"{name}\": {error}");
+    }
+    let mut text = format!(
+        "Pixora could not {verb} {} of {total} photos:\n",
+        failures.len()
+    );
+    for (name, error) in failures.iter().take(10) {
+        text.push_str(&format!("\n\"{name}\": {error}"));
+    }
+    if failures.len() > 10 {
+        text.push_str(&format!("\n…and {} more", failures.len() - 10));
+    }
+    text
+}
+
+fn usage_error(text: &str) -> ! {
+    show_error(text);
+    std::process::exit(1);
 }
 
 fn show_error(text: &str) {
@@ -215,4 +283,24 @@ fn show_error(text: &str) {
             MB_OK | MB_ICONERROR,
         )
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::failure_summary;
+
+    #[test]
+    fn failure_summary_formats_single_and_many() {
+        assert_eq!(
+            failure_summary("convert", 1, &[("a.jpg".into(), "boom".into())]),
+            "Pixora could not convert \"a.jpg\": boom"
+        );
+        let failures: Vec<(String, String)> = (0..12)
+            .map(|i| (format!("f{i}.jpg"), "boom".to_owned()))
+            .collect();
+        let text = failure_summary("convert", 20, &failures);
+        assert!(text.starts_with("Pixora could not convert 12 of 20 photos:"));
+        assert!(text.contains("\"f9.jpg\"") && !text.contains("\"f10.jpg\""));
+        assert!(text.ends_with("…and 2 more"));
+    }
 }

@@ -227,10 +227,13 @@ impl PixoraApp {
                             event.position.x - px(half_width),
                             event.position.y - px(area_top + half_height),
                         );
+                        // One wheel notch (16 px) is a 1.1× step; smaller trackpad deltas zoom
+                        // proportionally less.
+                        let factor = 1.1_f32.powf((delta.abs() / 16.0).min(1.0));
                         if delta > 0.0 {
-                            this.zoom_in(1.1, anchor, cx);
+                            this.zoom_in(factor, anchor, cx);
                         } else if delta < 0.0 {
-                            this.zoom_out(1.1, anchor, cx);
+                            this.zoom_out(factor, anchor, cx);
                         }
                     }),
                 )
@@ -718,7 +721,7 @@ impl PixoraApp {
         }));
     }
 
-    fn pause(&mut self) {
+    pub(super) fn pause(&mut self) {
         self.playing = false;
         self.playback_task = None;
     }
@@ -804,10 +807,10 @@ impl PixoraApp {
             .unwrap_or_else(|| fit_scale(self.viewer_dimensions, self.viewer_area))
     }
 
-    /// Slider, preset and typed values: a plain clamp, the only path below the fit scale.
+    /// Slider, preset and typed values: keeps the photo point at the view centre fixed. This is the
+    /// only path below the fit scale (`zoom_to` clamps to MIN_ZOOM..=MAX_ZOOM).
     pub(super) fn set_zoom(&mut self, scale: f32, cx: &mut Context<Self>) {
-        self.zoom = Some(scale.clamp(MIN_ZOOM, MAX_ZOOM));
-        cx.notify();
+        self.zoom_to(scale, point(px(0.0), px(0.0)), cx);
     }
 
     /// Applies a typed zoom ("150", "150%", " 37.5 % "); anything unparsable is ignored and the
