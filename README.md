@@ -37,7 +37,8 @@
 - **Info panel**: file size, dimensions, camera, lens, exposure, ISO, GPS, and a brightness histogram.
 - **Culling**: pick (`P`), reject (`X`), and rate 1–5 stars, then move every rejected photo into a `_rejected` subfolder in one click. Ctrl+click, Shift+click, or Ctrl+A selects several photos for batch culling, conversion, metadata removal or recycling.
 - **Remove metadata**: writes a `name_clean.ext` copy without EXIF, GPS, XMP, IPTC or comments. JPEG, PNG and WebP keep their pixels unless an EXIF rotation has to be baked in.
-- **Windows integration**: shows up in *Open with* and *Default apps*, uses a translucent Acrylic window, and adds a **Pixora ▸** Explorer menu for converting photos or removing metadata without opening the app.
+- **Set as desktop background**: right-click a photo (or use the viewer's **…** menu) to make it your wallpaper. Any supported format works, including WebP, HEIC and RAW, and EXIF rotation is applied.
+- **Windows integration**: shows up in *Open with* and *Default apps*, uses a translucent Acrylic window, and adds a **Pixora ▸** Explorer menu for converting photos or removing metadata without opening the app. It handles a whole selection at once, in one background process, with a single error summary if anything fails.
 
 **Supported formats:** JPEG, PNG, GIF (animated), WebP (animated), AVIF (view only), BMP, TIFF, ICO, TGA, QOI. Animations have play/pause (Space) and frame stepping (`,` and `.`). Editing is available for JPEG, PNG, WebP, BMP, and TIFF. HEIC/HEIF and camera RAW are view and convert-from only (not editable).
 
