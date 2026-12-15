@@ -1,0 +1,799 @@
+//! Viewer side of video playback: the player's state, its controls, frame grabs and trimming.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::{Disableable, Selectable};
+use gpui_kit::{
+    AppContext, Bounds, Context, Div, ParentElement, Pixels, RenderImage, SharedString, Size,
+    Styled, Task, Window, div, img, point, px, rgb, rgba, size,
+};
+use image::RgbaImage;
+
+use crate::app::{BAR_TINT, DarkButtonExt, JobToast, PixoraApp, ThumbState, file_name};
+use crate::scan::unique_path;
+use crate::video::{Player, PlayerSettings, PlayerStatus, VideoView, format_time};
+use crate::viewer::{range_track, slider_track};
+use crate::{SetTrimEnd, SetTrimStart, ToggleMute};
+
+/// Shortest clip the trim UI and the encoder accept, in seconds.
+const MIN_CLIP: f64 = 0.1;
+
+pub(super) struct VideoState {
+    pub(super) path: PathBuf,
+    player: Player,
+    frame: Option<Arc<RenderImage>>,
+    pub(super) status: PlayerStatus,
+    view: Option<VideoView>,
+    _tick: Task<()>,
+}
+
+pub(super) struct TrimRange {
+    pub(super) start: f64,
+    pub(super) end: f64,
+    pub(super) remove_audio: bool,
+}
+
+/// The part of the video that is on screen: the picture's rectangle clipped to the viewer area,
+/// and the crop and pixel size to ask the player for. Never asks for more pixels than the source
+/// region holds, because GPUI upscales a zoomed-in frame for free.
+pub(super) fn visible_view(
+    fit: Bounds<Pixels>,
+    area: Size<Pixels>,
+    scale: f32,
+    native: (u32, u32),
+) -> Option<(Bounds<Pixels>, VideoView)> {
+    let (left, top) = (f32::from(fit.origin.x), f32::from(fit.origin.y));
+    let (width, height) = (f32::from(fit.size.width), f32::from(fit.size.height));
+    let (right, bottom) = (left + width, top + height);
+    let (visible_left, visible_top) = (left.max(0.0), top.max(0.0));
+    let visible_right = right.min(f32::from(area.width));
+    let visible_bottom = bottom.min(f32::from(area.height));
+    let (visible_width, visible_height) =
+        (visible_right - visible_left, visible_bottom - visible_top);
+    if visible_width < 1.0 || visible_height < 1.0 || width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    let src = [
+        (visible_left - left) / width,
+        (visible_top - top) / height,
+        (visible_right - left) / width,
+        (visible_bottom - top) / height,
+    ];
+    let pixels = |visible: f32, from: f32, to: f32, native: u32| {
+        (visible * scale)
+            .round()
+            .min(((to - from) * native as f32).round())
+            .max(2.0) as u32
+    };
+    let bounds = Bounds {
+        origin: point(px(visible_left), px(visible_top)),
+        size: size(px(visible_width), px(visible_height)),
+    };
+    Some((
+        bounds,
+        VideoView {
+            src,
+            width: pixels(visible_width, src[0], src[2], native.0),
+            height: pixels(visible_height, src[1], src[3], native.1),
+        },
+    ))
+}
+
+pub(super) fn frame_file_stem(stem: &str, seconds: f64) -> String {
+    let total = (seconds.max(0.0) * 1000.0).round() as u64;
+    format!(
+        "{stem}_frame_{:02}-{:02}-{:03}",
+        total / 60_000,
+        total / 1000 % 60,
+        total % 1000
+    )
+}
+
+impl PixoraApp {
+    pub(super) fn ensure_video(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if self.video.as_ref().is_some_and(|video| video.path == path) {
+            return;
+        }
+        self.release_video();
+        self.release_animation();
+        let player = Player::open(
+            path.to_path_buf(),
+            PlayerSettings {
+                autoplay: !cx.reduce_motion(),
+                volume: self.video_volume,
+                muted: self.video_muted,
+                looping: self.video_loop,
+            },
+        );
+        let tick = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                if this.update(cx, |this, cx| this.poll_video(cx)).is_err() {
+                    break;
+                }
+            }
+        });
+        self.video = Some(VideoState {
+            path: path.to_path_buf(),
+            player,
+            frame: None,
+            status: PlayerStatus::default(),
+            view: None,
+            _tick: tick,
+        });
+    }
+
+    /// Stops the player and frees its picture. The player winds down in the background.
+    pub(super) fn release_video(&mut self) {
+        self.drop_video(false);
+    }
+
+    /// Like `release_video`, but returns only once the file is closed.
+    pub(super) fn close_video(&mut self) {
+        self.drop_video(true);
+    }
+
+    fn drop_video(&mut self, wait: bool) {
+        self.trim = None;
+        if let Some(state) = self.video.take() {
+            if let Some(frame) = state.frame {
+                self.queue_drop_image(frame);
+            }
+            if wait {
+                state.player.close();
+            }
+        }
+    }
+
+    fn poll_video(&mut self, cx: &mut Context<Self>) {
+        let Some(state) = self.video.as_mut() else {
+            return;
+        };
+        let mut changed = false;
+        let mut dropped = None;
+        if let Some(frame) = state.player.take_frame()
+            && let Some(rgba) = RgbaImage::from_raw(frame.width, frame.height, frame.bgra)
+        {
+            // The player hands over BGRA, which is what RenderImage stores.
+            let image = Arc::new(RenderImage::new(vec![image::Frame::new(rgba)]));
+            dropped = state.frame.replace(image);
+            changed = true;
+        }
+        let status = state.player.status();
+        if status != state.status {
+            state.status = status.clone();
+            changed = true;
+        }
+        let grab = state.player.take_grab();
+        if let Some(old) = dropped {
+            self.queue_drop_image(old);
+        }
+        if status.loaded && status.width > 0 && self.viewer_dimensions.is_none() {
+            self.viewer_dimensions = Some((status.width, status.height));
+            changed = true;
+        }
+        match grab {
+            Some(Ok(path)) => {
+                self.add_saved(&path, cx);
+                self.notify(Notification::success(format!(
+                    "Saved \"{}\"",
+                    file_name(&path)
+                )));
+                changed = true;
+            }
+            Some(Err(error)) => {
+                self.notify(Notification::error(format!(
+                    "Could not save frame: {error}"
+                )));
+                changed = true;
+            }
+            None => {}
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// Lists a file the app just wrote next to the photos it is showing.
+    fn add_saved(&mut self, out: &Path, cx: &mut Context<Self>) {
+        if self.folder.as_deref() == out.parent() && !self.images.iter().any(|path| path == out) {
+            self.images.push(out.to_path_buf());
+            self.set_sort(self.sort_key, self.sort_descending, cx);
+        }
+    }
+
+    pub(super) fn video_duration(&self) -> f64 {
+        self.video
+            .as_ref()
+            .map_or(0.0, |video| video.status.duration)
+    }
+
+    pub(super) fn seek_fraction(&mut self, fraction: f32) {
+        self.seek_hold = Some(Instant::now());
+        if let Some(video) = &self.video {
+            video
+                .player
+                .seek(f64::from(fraction.clamp(0.0, 1.0)) * video.status.duration);
+        }
+    }
+
+    pub(super) fn set_video_volume(&mut self, volume: f32, cx: &mut Context<Self>) {
+        self.video_volume = f64::from(volume.clamp(0.0, 1.0));
+        if let Some(video) = &self.video {
+            video.player.set_volume(self.video_volume);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn toggle_video_playback(&mut self, cx: &mut Context<Self>) {
+        if let Some(video) = &self.video {
+            if video.status.paused || video.status.ended {
+                video.player.play();
+            } else {
+                video.player.pause();
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn step_video(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if let Some(video) = &self.video {
+            video.player.step(forward);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn on_toggle_mute(
+        &mut self,
+        _: &ToggleMute,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_mute(cx);
+    }
+
+    fn toggle_mute(&mut self, cx: &mut Context<Self>) {
+        self.video_muted = !self.video_muted;
+        if let Some(video) = &self.video {
+            video.player.set_muted(self.video_muted);
+        }
+        cx.notify();
+    }
+
+    fn toggle_loop(&mut self, cx: &mut Context<Self>) {
+        self.video_loop = !self.video_loop;
+        if let Some(video) = &self.video {
+            video.player.set_looping(self.video_loop);
+        }
+        cx.notify();
+    }
+
+    fn save_frame(&mut self) {
+        let Some(video) = &self.video else {
+            return;
+        };
+        let stem = video.path.file_stem().unwrap_or_default().to_string_lossy();
+        let dir = video.path.parent().unwrap_or_else(|| Path::new("."));
+        let name = frame_file_stem(&stem, video.status.position);
+        video.player.grab(unique_path(dir, &name, "png"));
+    }
+
+    // ---- trim ----
+
+    pub(super) fn begin_trim(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let duration = self.video_duration();
+        if duration <= 0.0 {
+            return;
+        }
+        self.trim = Some(TrimRange {
+            start: 0.0,
+            end: duration,
+            remove_audio: false,
+        });
+        self.trim_slider
+            .update(cx, |slider, cx| slider.set_value((0.0, 1000.0), window, cx));
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    pub(super) fn trim_slider_moved(&mut self, from: f32, to: f32, cx: &mut Context<Self>) {
+        let (Some(trim), Some(video)) = (self.trim.as_mut(), self.video.as_ref()) else {
+            return;
+        };
+        let duration = video.status.duration;
+        let start = f64::from(from) / 1000.0 * duration;
+        let end = f64::from(to) / 1000.0 * duration;
+        let start_moved = (start - trim.start).abs() > (end - trim.end).abs();
+        trim.start = start;
+        trim.end = end;
+        video.player.seek(if start_moved { start } else { end });
+        cx.notify();
+    }
+
+    /// Sets one end of the clip to the playhead and moves the slider to match.
+    fn mark_trim(&mut self, start_side: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(trim), Some(video)) = (self.trim.as_mut(), self.video.as_ref()) else {
+            return;
+        };
+        let (position, duration) = (video.status.position, video.status.duration);
+        if start_side {
+            trim.start = position.min(trim.end - MIN_CLIP).max(0.0);
+        } else {
+            trim.end = position.max(trim.start + MIN_CLIP).min(duration);
+        }
+        let range = (
+            (trim.start / duration * 1000.0) as f32,
+            (trim.end / duration * 1000.0) as f32,
+        );
+        self.trim_slider
+            .update(cx, |slider, cx| slider.set_value(range, window, cx));
+        cx.notify();
+    }
+
+    pub(super) fn on_set_trim_start(
+        &mut self,
+        _: &SetTrimStart,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.mark_trim(true, window, cx);
+    }
+
+    pub(super) fn on_set_trim_end(
+        &mut self,
+        _: &SetTrimEnd,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.mark_trim(false, window, cx);
+    }
+
+    fn export_trim(&mut self, cx: &mut Context<Self>) {
+        let (Some(trim), Some(video)) = (self.trim.take(), self.video.as_ref()) else {
+            return;
+        };
+        let source = video.path.clone();
+        let stem = source.file_stem().unwrap_or_default().to_string_lossy();
+        let dir = source.parent().unwrap_or_else(|| Path::new("."));
+        let output = unique_path(dir, &format!("{stem}_trimmed"), "mp4");
+        let name = file_name(&output);
+        let toast = SharedString::from(format!("job:{}", self.next_job));
+        self.next_job += 1;
+        self.notify(
+            Notification::info(format!("Exporting \"{name}\"… 0%"))
+                .id1::<JobToast>(toast.clone())
+                .autohide(false),
+        );
+
+        let progress = Arc::new(AtomicU32::new(0));
+        let done = Arc::new(AtomicBool::new(false));
+        self.trim_task = Some(cx.spawn(async move |this, cx| {
+            let export = {
+                let (progress, done, output) = (progress.clone(), done.clone(), output.clone());
+                cx.background_spawn(async move {
+                    let result = crate::trim::export(
+                        &source,
+                        &output,
+                        trim.start,
+                        trim.end,
+                        trim.remove_audio,
+                        &progress,
+                    );
+                    done.store(true, Ordering::Release);
+                    result
+                })
+            };
+            while !done.load(Ordering::Acquire) {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                let text = format!(
+                    "Exporting \"{name}\"… {}%",
+                    progress.load(Ordering::Relaxed) / 10
+                );
+                let toast = toast.clone();
+                if this
+                    .update(cx, |this, cx| {
+                        this.notify(
+                            Notification::info(text)
+                                .id1::<JobToast>(toast)
+                                .autohide(false),
+                        );
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            let result = export.await;
+            this.update(cx, |this, cx| {
+                this.trim_task = None;
+                let note = match result {
+                    Ok(clip) => {
+                        this.add_saved(&clip.path, cx);
+                        let suffix = if clip.audio_dropped {
+                            " without audio (unsupported audio format)"
+                        } else {
+                            ""
+                        };
+                        Notification::success(format!("Saved \"{name}\"{suffix}"))
+                    }
+                    Err(error) => Notification::error(format!("Could not export clip: {error:#}")),
+                };
+                this.notify(note.id1::<JobToast>(toast));
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    // ---- rendering ----
+
+    /// The picture layer of the viewer area. Video sits at the visible part of its rectangle only,
+    /// so a zoomed 4K video still costs one window-sized frame.
+    pub(super) fn render_video_surface(
+        &mut self,
+        path: &Path,
+        fit: Bounds<Pixels>,
+        area: Size<Pixels>,
+        scale: f32,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        self.ensure_video(path, cx);
+        let layer = div().absolute().left(px(0.0)).top(px(0.0)).size_full();
+        let Some(video) = self.video.as_mut() else {
+            return layer;
+        };
+        if let Some(error) = &video.status.error {
+            return layer
+                .flex()
+                .items_center()
+                .justify_center()
+                .px(px(24.0))
+                .text_center()
+                .text_color(rgb(0xa1a1aa))
+                .child(error.clone());
+        }
+        let visible = self
+            .viewer_dimensions
+            .and_then(|native| visible_view(fit, area, scale, native));
+        if let Some((bounds, view)) = visible {
+            if video.view != Some(view) {
+                video.player.set_view(view);
+                video.view = Some(view);
+            }
+            let picture = match (&video.frame, self.thumbs.get(path)) {
+                (Some(frame), _) => Some((frame.clone(), bounds)),
+                (None, Some(ThumbState::Ready(thumb))) => Some((thumb.clone(), fit)),
+                _ => None,
+            };
+            if let Some((image, at)) = picture {
+                return layer.child(
+                    div()
+                        .absolute()
+                        .left(at.origin.x)
+                        .top(at.origin.y)
+                        .w(at.size.width)
+                        .h(at.size.height)
+                        .child(img(image).size_full()),
+                );
+            }
+        }
+        layer
+    }
+
+    /// Keeps the seek slider on the playhead unless the user is dragging it.
+    pub(super) fn sync_video_sliders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(video) = &self.video else {
+            return;
+        };
+        let held = self
+            .seek_hold
+            .is_some_and(|at| at.elapsed() < Duration::from_millis(400));
+        let duration = video.status.duration;
+        if !held && duration > 0.0 {
+            let target = (video.status.position / duration * 1000.0).clamp(0.0, 1000.0) as f32;
+            if (self.seek_slider.read(cx).value().start() - target).abs() > 0.5 {
+                self.seek_slider
+                    .update(cx, |slider, cx| slider.set_value(target, window, cx));
+            }
+        }
+        let volume = self.video_volume as f32 * 100.0;
+        if (self.volume_slider.read(cx).value().start() - volume).abs() > 0.5 {
+            self.volume_slider
+                .update(cx, |slider, cx| slider.set_value(volume, window, cx));
+        }
+    }
+
+    pub(super) fn render_seek_row(&self, cx: &mut Context<Self>) -> Div {
+        let (position, duration) = self.video.as_ref().map_or((0.0, 0.0), |video| {
+            (video.status.position, video.status.duration)
+        });
+        let thumb_at = (self.seek_slider.read(cx).value().start() / 1000.0).clamp(0.0, 1.0);
+        let time = |seconds: f64| {
+            div()
+                .w(px(52.0))
+                .flex_none()
+                .text_color(rgb(0xa1a1aa))
+                .text_size(px(12.0))
+                .child(format_time(seconds))
+        };
+        div()
+            .h(px(36.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .px(px(14.0))
+            .bg(rgba(BAR_TINT))
+            .border_t(px(1.0))
+            .border_color(rgb(0x27272a))
+            .child(time(position))
+            .child(slider_track(&self.seek_slider, thumb_at).flex_1().min_w_0())
+            .child(time(duration).text_right())
+    }
+
+    pub(super) fn render_trim_row(&self, cx: &mut Context<Self>) -> Div {
+        let duration = self.video_duration().max(0.001);
+        let (start, end, remove_audio) = self.trim.as_ref().map_or((0.0, 0.0, false), |trim| {
+            (trim.start, trim.end, trim.remove_audio)
+        });
+        let has_audio = self
+            .video
+            .as_ref()
+            .is_some_and(|video| video.status.has_audio);
+        let mut row = div()
+            .h(px(44.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .px(px(14.0))
+            .bg(rgba(BAR_TINT))
+            .border_t(px(1.0))
+            .border_color(rgb(0x27272a))
+            .child(
+                Button::new("trim-start")
+                    .label("Start")
+                    .ghost()
+                    .on_dark(cx)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.mark_trim(true, window, cx);
+                        window.focus(&this.focus, cx);
+                    })),
+            )
+            .child(
+                div()
+                    .text_color(rgb(0xe4e4e7))
+                    .text_size(px(12.0))
+                    .child(format_time(start)),
+            )
+            .child(
+                range_track(
+                    &self.trim_slider,
+                    (start / duration) as f32,
+                    (end / duration) as f32,
+                )
+                .flex_1()
+                .min_w_0(),
+            )
+            .child(
+                div()
+                    .text_color(rgb(0xe4e4e7))
+                    .text_size(px(12.0))
+                    .child(format_time(end)),
+            )
+            .child(
+                Button::new("trim-end")
+                    .label("End")
+                    .ghost()
+                    .on_dark(cx)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.mark_trim(false, window, cx);
+                        window.focus(&this.focus, cx);
+                    })),
+            );
+        if has_audio {
+            row = row.child(
+                Button::new("remove-audio")
+                    .icon(IconName::VolumeX)
+                    .label("Remove audio")
+                    .ghost()
+                    .on_dark(cx)
+                    .selected(remove_audio)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if let Some(trim) = this.trim.as_mut() {
+                            trim.remove_audio = !trim.remove_audio;
+                        }
+                        window.focus(&this.focus, cx);
+                        cx.notify();
+                    })),
+            );
+        }
+        row.child(
+            Button::new("trim-export")
+                .label("Export")
+                .primary()
+                .disabled(end - start < MIN_CLIP)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.export_trim(cx);
+                    window.focus(&this.focus, cx);
+                })),
+        )
+        .child(
+            Button::new("trim-cancel")
+                .label("Cancel")
+                .ghost()
+                .on_dark(cx)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.trim = None;
+                    window.focus(&this.focus, cx);
+                    cx.notify();
+                })),
+        )
+    }
+
+    /// Transport, volume, loop and frame-grab buttons that take the place of the animation controls.
+    pub(super) fn video_controls(&self, strip: Div, cx: &mut Context<Self>) -> Div {
+        let playing = self
+            .video
+            .as_ref()
+            .is_some_and(|video| !video.status.paused && !video.status.ended);
+        let volume_at = (self.volume_slider.read(cx).value().start() / 100.0).clamp(0.0, 1.0);
+        strip
+            .child(
+                Button::new("frame-prev")
+                    .icon(IconName::StepBack)
+                    .tooltip("Previous frame (,)")
+                    .ghost()
+                    .on_dark(cx)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.step_video(false, cx);
+                        window.focus(&this.focus, cx);
+                    })),
+            )
+            .child(
+                Button::new("play-pause")
+                    .icon(if playing {
+                        IconName::Pause
+                    } else {
+                        IconName::Play
+                    })
+                    .tooltip(if playing {
+                        "Pause (Space)"
+                    } else {
+                        "Play (Space)"
+                    })
+                    .ghost()
+                    .on_dark(cx)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_video_playback(cx);
+                        window.focus(&this.focus, cx);
+                    })),
+            )
+            .child(
+                Button::new("frame-next")
+                    .icon(IconName::StepForward)
+                    .tooltip("Next frame (.)")
+                    .ghost()
+                    .on_dark(cx)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.step_video(true, cx);
+                        window.focus(&this.focus, cx);
+                    })),
+            )
+            .child(
+                Button::new("mute")
+                    .icon(if self.video_muted {
+                        IconName::VolumeX
+                    } else {
+                        IconName::Volume2
+                    })
+                    .tooltip(if self.video_muted {
+                        "Unmute (M)"
+                    } else {
+                        "Mute (M)"
+                    })
+                    .ghost()
+                    .on_dark(cx)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_mute(cx);
+                        window.focus(&this.focus, cx);
+                    })),
+            )
+            .child(slider_track(&self.volume_slider, volume_at).w(px(72.0)))
+            .child(
+                Button::new("loop")
+                    .icon(IconName::Repeat)
+                    .tooltip("Loop")
+                    .ghost()
+                    .on_dark(cx)
+                    .selected(self.video_loop)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_loop(cx);
+                        window.focus(&this.focus, cx);
+                    })),
+            )
+            .child(
+                Button::new("save-frame")
+                    .icon(IconName::Camera)
+                    .tooltip("Save frame as PNG")
+                    .ghost()
+                    .on_dark(cx)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.save_frame();
+                        window.focus(&this.focus, cx);
+                    })),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bounds(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
+        Bounds {
+            origin: point(px(x), px(y)),
+            size: size(px(w), px(h)),
+        }
+    }
+
+    #[test]
+    fn whole_video_visible_asks_for_screen_pixels() {
+        let (visible, view) = visible_view(
+            bounds(100.0, 50.0, 400.0, 225.0),
+            size(px(600.0), px(325.0)),
+            1.0,
+            (3840, 2160),
+        )
+        .unwrap();
+        assert_eq!(view.src, [0.0, 0.0, 1.0, 1.0]);
+        assert_eq!((view.width, view.height), (400, 225));
+        assert_eq!(visible, bounds(100.0, 50.0, 400.0, 225.0));
+    }
+
+    #[test]
+    fn zoomed_video_crops_and_caps_at_native_pixels() {
+        let (visible, view) = visible_view(
+            bounds(-1500.0, -800.0, 3600.0, 2025.0),
+            size(px(600.0), px(325.0)),
+            2.0,
+            (3840, 2160),
+        )
+        .unwrap();
+        let expected = [0.4167, 0.395, 0.5833, 0.5556];
+        for (got, want) in view.src.iter().zip(expected) {
+            assert!((got - want).abs() < 0.001, "{:?}", view.src);
+        }
+        assert_eq!((view.width, view.height), (640, 347));
+        assert_eq!(visible, bounds(0.0, 0.0, 600.0, 325.0));
+    }
+
+    #[test]
+    fn video_outside_the_area_is_not_requested() {
+        let view = visible_view(
+            bounds(700.0, 0.0, 400.0, 225.0),
+            size(px(600.0), px(325.0)),
+            1.0,
+            (1920, 1080),
+        );
+        assert!(view.is_none());
+    }
+
+    #[test]
+    fn frame_names_carry_the_timestamp() {
+        assert_eq!(frame_file_stem("clip", 83.45), "clip_frame_01-23-450");
+        assert_eq!(frame_file_stem("clip", 3725.0), "clip_frame_62-05-000");
+    }
+}

@@ -5402,6 +5402,8 @@ dependencies = [
  "serde",
  "serde_json",
  "webp",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
  "windows-sys 0.61.2",
  "winreg",
  "winresource",

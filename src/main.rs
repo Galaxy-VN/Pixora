@@ -15,6 +15,9 @@ mod register;
 mod scan;
 mod shell_queue;
 mod thumbs;
+mod trim;
+mod video;
+mod video_viewer;
 mod viewer;
 mod wallpaper;
 
@@ -55,6 +58,9 @@ gpui_kit::actions!(
         PrevFrame,
         SelectAll,
         ClearSelection,
+        ToggleMute,
+        SetTrimStart,
+        SetTrimEnd,
     ]
 );
 
@@ -158,6 +164,9 @@ fn main() {
             KeyBinding::new("space", TogglePlayback, Some("Viewer && !Input")),
             KeyBinding::new(".", NextFrame, Some("Viewer && !Input")),
             KeyBinding::new(",", PrevFrame, Some("Viewer && !Input")),
+            KeyBinding::new("m", ToggleMute, Some("Viewer && !Input")),
+            KeyBinding::new("[", SetTrimStart, Some("Viewer && !Input")),
+            KeyBinding::new("]", SetTrimEnd, Some("Viewer && !Input")),
         ]);
 
         let options = WindowOptions {

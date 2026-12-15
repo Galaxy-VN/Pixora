@@ -9,6 +9,9 @@ pub const EXTS: &[&str] = &[
     "raf", "pef", "srw", "3fr", "fff", "iiq", "erf", "kdc", "dcr", "mef", "mos", "mrw", "x3f",
 ];
 
+/// Videos Media Foundation plays; they share the photo list but are never decoded as stills.
+pub const VIDEO_EXTS: &[&str] = &["mp4", "m4v", "webm", "mkv", "mov"];
+
 /// HEIF stills decoded by heif-oxide (`hif` is Fujifilm's extension).
 pub const HEIF_EXTS: &[&str] = &["heic", "heif", "hif"];
 /// Camera RAW formats rawler decodes.
@@ -60,6 +63,15 @@ pub fn is_heif(path: &Path) -> bool {
     })
 }
 
+pub fn is_video(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| {
+        VIDEO_EXTS.iter().any(|allowed| {
+            ext.as_encoded_bytes()
+                .eq_ignore_ascii_case(allowed.as_bytes())
+        })
+    })
+}
+
 pub fn is_raw(path: &Path) -> bool {
     path.extension().is_some_and(|ext| {
         RAW_EXTS.iter().any(|allowed| {
@@ -93,7 +105,7 @@ pub fn scan_folder(dir: &Path) -> io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
         let path = entry.path();
         if file_type.is_dir() {
             subdirs.push(path);
-        } else if file_type.is_file() && is_image(&path) {
+        } else if file_type.is_file() && (is_image(&path) || is_video(&path)) {
             images.push(path);
         }
     }
@@ -303,6 +315,19 @@ mod tests {
             "image filtering and lowercase sort"
         );
         assert_eq!(subdirs, vec![temp.0.join("sub")]);
+    }
+
+    #[test]
+    fn videos_are_listed_with_photos() {
+        assert!(is_video(Path::new("a.MP4")) && is_video(Path::new("b.webm")));
+        assert!(!is_video(Path::new("c.mp3")) && !is_video(Path::new("d.jpg")));
+
+        let temp = TempDir::new("video");
+        for name in ["x.mp4", "y.jpg", "z.txt"] {
+            fs::write(temp.0.join(name), b"test").expect("write test file");
+        }
+        let (_, images) = scan_folder(&temp.0).expect("scan folder");
+        assert_eq!(images, vec![temp.0.join("x.mp4"), temp.0.join("y.jpg")]);
     }
 
     #[test]

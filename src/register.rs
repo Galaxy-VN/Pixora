@@ -7,7 +7,7 @@ use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_WRITE};
 
 use crate::conversion::{Target, is_noop};
 use crate::metadata::can_strip;
-use crate::scan::EXTS;
+use crate::scan::{EXTS, VIDEO_EXTS};
 
 /// Per-user registration writes HKCU; `system` (all users, needs admin) writes HKLM.
 fn root(system: bool) -> RegKey {
@@ -30,19 +30,34 @@ pub fn register(system: bool) -> Result<()> {
     let (command, _) = open.create_subkey("command")?;
     command.set_value("", &format!("\"{executable}\" \"%1\""))?;
 
+    let (video, _) = classes.create_subkey("Pixora.Video")?;
+    video.set_value("", &"Pixora Video")?;
+    let (video_icon, _) = video.create_subkey("DefaultIcon")?;
+    video_icon.set_value("", &format!("{executable},0"))?;
+    let (video_open, _) = video.create_subkey("shell\\open")?;
+    let (video_command, _) = video_open.create_subkey("command")?;
+    video_command.set_value("", &format!("\"{executable}\" \"%1\""))?;
+
     for extension in EXTS {
         let (progids, _) = classes.create_subkey(format!(".{extension}\\OpenWithProgids"))?;
         progids.set_value("Pixora.Image", &"")?;
+    }
+    for extension in VIDEO_EXTS {
+        let (progids, _) = classes.create_subkey(format!(".{extension}\\OpenWithProgids"))?;
+        progids.set_value("Pixora.Video", &"")?;
     }
     register_shell_menu(&classes, &executable)?;
 
     let (pixora, _) = root(system).create_subkey("Software\\Pixora")?;
     let (capabilities, _) = pixora.create_subkey("Capabilities")?;
     capabilities.set_value("ApplicationName", &"Pixora")?;
-    capabilities.set_value("ApplicationDescription", &"Fast photo viewer")?;
+    capabilities.set_value("ApplicationDescription", &"Fast photo and video viewer")?;
     let (associations, _) = capabilities.create_subkey("FileAssociations")?;
     for extension in EXTS {
         associations.set_value(format!(".{extension}"), &"Pixora.Image")?;
+    }
+    for extension in VIDEO_EXTS {
+        associations.set_value(format!(".{extension}"), &"Pixora.Video")?;
     }
     let (registered, _) = root(system).create_subkey("Software\\RegisteredApplications")?;
     registered.set_value("Pixora", &"Software\\Pixora\\Capabilities")?;
@@ -54,6 +69,7 @@ pub fn register(system: bool) -> Result<()> {
 pub fn unregister(system: bool) -> Result<()> {
     let hive = root(system);
     ignore_not_found(hive.delete_subkey_all("Software\\Classes\\Pixora.Image"))?;
+    ignore_not_found(hive.delete_subkey_all("Software\\Classes\\Pixora.Video"))?;
     ignore_not_found(hive.delete_subkey_all("Software\\Pixora"))?;
 
     if let Some(registered) =
@@ -69,6 +85,13 @@ pub fn unregister(system: bool) -> Result<()> {
             if let Some(progids) = open_if_exists(classes.open_subkey_with_flags(path, KEY_WRITE))?
             {
                 ignore_not_found(progids.delete_value("Pixora.Image"))?;
+            }
+        }
+        for extension in VIDEO_EXTS {
+            let path = format!(".{extension}\\OpenWithProgids");
+            if let Some(progids) = open_if_exists(classes.open_subkey_with_flags(path, KEY_WRITE))?
+            {
+                ignore_not_found(progids.delete_value("Pixora.Video"))?;
             }
         }
     }

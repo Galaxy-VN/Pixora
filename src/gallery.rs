@@ -15,7 +15,7 @@ use super::app::{
     BAR_TINT, DarkButtonExt, Filter, Job, PixoraApp, SURFACE_TINT, ThumbState, display_path,
 };
 use super::marks::{Flag, Mark};
-use super::scan::{SortKey, is_editable, move_files};
+use super::scan::{SortKey, is_editable, is_video, move_files};
 use crate::catalog::{Criterion, MetaFilter, criterion_values};
 use crate::conversion::{SCALES, Target, is_noop};
 use crate::metadata::can_strip;
@@ -109,7 +109,7 @@ pub(super) fn convert_items(
     window: &mut Window,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
-    let paths = paths.to_vec();
+    let paths: Vec<PathBuf> = paths.iter().filter(|p| !is_video(p)).cloned().collect();
     let menu = [Target::Png, Target::Jpg, Target::Webp]
         .into_iter()
         .fold(menu, |menu, target| {
@@ -936,6 +936,23 @@ impl PixoraApp {
                         .h(px(thumb_px))
                         .child(thumb)
                         .child(badges);
+                    if is_video(&path) {
+                        thumb_box = thumb_box.child(
+                            div()
+                                .absolute()
+                                .top(px(6.0))
+                                .left(px(6.0))
+                                .px(px(4.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .bg(rgb(0x111827))
+                                .child(
+                                    Icon::new(IconName::Play)
+                                        .size(px(14.0))
+                                        .text_color(rgb(0xe5e7eb)),
+                                ),
+                        );
+                    }
                     if self.filter == Filter::Duplicates
                         && let Some(n) = self.duplicate_group.get(&path)
                     {
@@ -1095,10 +1112,11 @@ impl PixoraApp {
                             .separator();
                         let paths = std::slice::from_ref(&menu_path);
                         let menu = convert_submenu(menu, &menu_view, paths, window, cx);
-                        let menu = menu
-                            .item(strip_item(&menu_view, window, paths))
-                            .item(wallpaper_item(&menu_view, window, &menu_path))
-                            .separator();
+                        let mut menu = menu.item(strip_item(&menu_view, window, paths));
+                        if !is_video(&menu_path) {
+                            menu = menu.item(wallpaper_item(&menu_view, window, &menu_path));
+                        }
+                        let menu = menu.separator();
                         path_items(menu, &menu_path).separator().item(path_item(
                             "Move to Recycle Bin…",
                             &menu_view,

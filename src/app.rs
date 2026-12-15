@@ -18,11 +18,12 @@ use crate::editor::EditSession;
 use crate::gallery::ThumbSize;
 use crate::info::{PhotoInfo, read_info};
 use crate::marks::{Flag, Mark, Marks, store_path};
-use crate::scan::{SortKey, is_image, recycle_file, scan_folder, sort_images};
+use crate::scan::{SortKey, is_image, is_video, recycle_file, scan_folder, sort_images};
 use crate::thumbs::{Frames, decode_thumbnail, read_dimensions};
+use crate::video_viewer::{TrimRange, VideoState};
 use crate::{MoveToRecycleBin, Refresh};
 
-struct JobToast;
+pub(super) struct JobToast;
 
 /// File work that runs on one photo or a whole selection.
 #[derive(Clone, Copy)]
@@ -61,7 +62,7 @@ impl Job {
     }
 }
 
-fn file_name(path: &Path) -> String {
+pub(super) fn file_name(path: &Path) -> String {
     path.file_name()
         .unwrap_or_default()
         .to_string_lossy()
@@ -136,6 +137,19 @@ pub struct PixoraApp {
     _zoom_subscription: Subscription,
     pub(super) zoom_input: Entity<InputState>,
     _zoom_input_subscription: Subscription,
+    pub(super) video: Option<VideoState>,
+    pub(super) video_volume: f64,
+    pub(super) video_muted: bool,
+    pub(super) video_loop: bool,
+    pub(super) seek_slider: Entity<SliderState>,
+    _seek_subscription: Subscription,
+    pub(super) seek_hold: Option<std::time::Instant>,
+    pub(super) volume_slider: Entity<SliderState>,
+    _volume_subscription: Subscription,
+    pub(super) trim_slider: Entity<SliderState>,
+    _trim_subscription: Subscription,
+    pub(super) trim: Option<TrimRange>,
+    pub(super) trim_task: Option<Task<()>>,
     pub(super) pan: Point<Pixels>,
     pub(super) drag_from: Option<Point<Pixels>>,
     pub(super) viewer_cache: Entity<RetainAllImageCache>,
@@ -158,7 +172,7 @@ pub struct PixoraApp {
     last_title: String,
     pub(super) selected: HashSet<PathBuf>,
     pub(super) select_anchor: Option<PathBuf>,
-    next_job: u64,
+    pub(super) next_job: u64,
     pub(super) meta: HashMap<PathBuf, PhotoMeta>,
     pub(super) meta_loading: bool,
     meta_task: Option<Task<()>>,
@@ -205,6 +219,62 @@ impl PixoraApp {
                     this.apply_zoom_text(&text, cx);
                 }
                 _ => {}
+            },
+        );
+        let seek_slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.0)
+                .max(1000.0)
+                .step(0.1)
+                .default_value(0.0)
+        });
+        let seek_subscription = cx.subscribe_in(
+            &seek_slider,
+            window,
+            |this, _, event: &SliderEvent, window, cx| match event {
+                SliderEvent::Change(value) => this.seek_fraction(value.start() / 1000.0),
+                SliderEvent::Release(value) => {
+                    this.seek_fraction(value.start() / 1000.0);
+                    window.focus(&this.focus, cx);
+                }
+            },
+        );
+        let volume_slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.0)
+                .max(100.0)
+                .step(1.0)
+                .default_value(100.0)
+        });
+        let volume_subscription = cx.subscribe_in(
+            &volume_slider,
+            window,
+            |this, _, event: &SliderEvent, window, cx| match event {
+                SliderEvent::Change(value) => this.set_video_volume(value.start() / 100.0, cx),
+                SliderEvent::Release(value) => {
+                    this.set_video_volume(value.start() / 100.0, cx);
+                    window.focus(&this.focus, cx);
+                }
+            },
+        );
+        let trim_slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.0)
+                .max(1000.0)
+                .step(0.1)
+                .default_value((0.0, 1000.0))
+        });
+        let trim_subscription = cx.subscribe_in(
+            &trim_slider,
+            window,
+            |this, _, event: &SliderEvent, window, cx| match event {
+                SliderEvent::Change(value) => {
+                    this.trim_slider_moved(value.start(), value.end(), cx)
+                }
+                SliderEvent::Release(value) => {
+                    this.trim_slider_moved(value.start(), value.end(), cx);
+                    window.focus(&this.focus, cx);
+                }
             },
         );
         let mut app = Self {
@@ -263,6 +333,19 @@ impl PixoraApp {
             _zoom_subscription: zoom_subscription,
             zoom_input,
             _zoom_input_subscription: zoom_input_subscription,
+            video: None,
+            video_volume: 1.0,
+            video_muted: false,
+            video_loop: false,
+            seek_slider,
+            _seek_subscription: seek_subscription,
+            seek_hold: None,
+            volume_slider,
+            _volume_subscription: volume_subscription,
+            trim_slider,
+            _trim_subscription: trim_subscription,
+            trim: None,
+            trim_task: None,
         };
 
         if let Some(path) = start {
@@ -316,6 +399,7 @@ impl PixoraApp {
         self.clear_thumbs();
         self.viewer_cache_dirty = true;
         self.release_animation();
+        self.release_video();
         self.folder = Some(dir.clone());
         self.subdirs = subdirs;
         self.images = images;
@@ -452,8 +536,11 @@ impl PixoraApp {
     }
 
     fn refresh_viewer_dimensions(&mut self) {
+        // A video reports its size once the player has loaded it, which keeps Media Foundation
+        // off the UI thread.
         self.viewer_dimensions = self
             .current_path()
+            .filter(|path| !is_video(path))
             .and_then(|path| read_dimensions(&path).ok());
     }
 
@@ -705,7 +792,12 @@ impl PixoraApp {
         if self.duplicates.is_some() || self.duplicate_task.is_some() {
             return;
         }
-        let paths = self.images.clone();
+        let paths: Vec<PathBuf> = self
+            .images
+            .iter()
+            .filter(|p| !is_video(p))
+            .cloned()
+            .collect();
         let total = paths.len();
         self.duplicate_progress = Some((0, total));
         // Four full decodes at once bound memory; each 24 MP photo is about 72 MB.
@@ -967,6 +1059,13 @@ impl PixoraApp {
         };
         let first_name = file_name(first);
         let mut moved = 0;
+        if self
+            .video
+            .as_ref()
+            .is_some_and(|video| paths.contains(&video.path))
+        {
+            self.close_video();
+        }
         let mut first_error: Option<(String, String)> = None;
         for path in paths {
             match recycle_file(Path::new(&display_path(&path))) {
@@ -1103,6 +1202,9 @@ impl Render for PixoraApp {
             .on_action(cx.listener(Self::on_toggle_playback))
             .on_action(cx.listener(Self::on_next_frame))
             .on_action(cx.listener(Self::on_prev_frame))
+            .on_action(cx.listener(Self::on_toggle_mute))
+            .on_action(cx.listener(Self::on_set_trim_start))
+            .on_action(cx.listener(Self::on_set_trim_end))
             .on_action(cx.listener(Self::on_refresh))
             .on_action(cx.listener(Self::on_move_to_recycle_bin))
             .on_action(cx.listener(Self::on_select_all))

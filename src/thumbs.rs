@@ -125,6 +125,9 @@ fn decode_avif(path: &Path) -> Result<DynamicImage> {
 
 /// Size as displayed: EXIF quarter turns swap the axes (GPUI applies the orientation when drawing).
 pub fn read_dimensions(path: &Path) -> Result<(u32, u32)> {
+    if crate::scan::is_video(path) {
+        return crate::video::dimensions(path);
+    }
     if is_avif(path) {
         let meta = avif_parse::read_avif(&mut BufReader::new(File::open(path)?))
             .and_then(|avif| avif.primary_item_metadata())
@@ -154,6 +157,9 @@ pub fn read_dimensions(path: &Path) -> Result<(u32, u32)> {
 
 // shortcut: HEIC thumbnails fully decode the primary image (~0.3–1 s each), read the embedded thmb item if large HEIC folders feel slow; gallery RAW thumbnails likewise full-decode the preview (raw::decode's thumbnail path may still be a full preview)
 pub fn decode_thumbnail(path: &Path) -> Result<Arc<RenderImage>> {
+    if crate::scan::is_video(path) {
+        return Ok(to_render_image(crate::video::thumbnail(path, THUMB)?));
+    }
     let image = if is_raw(path) {
         crate::raw::decode(path, true)?
     } else {

@@ -3,8 +3,7 @@ use std::path::Path;
 use super::app::{BAR_TINT, DarkButtonExt, PixoraApp, SURFACE_TINT, Screen};
 use super::gallery::{app_item, convert_submenu, path_items, strip_item, wallpaper_item};
 use super::marks::Flag;
-use super::scan::is_editable;
-use super::scan::is_frame_source;
+use super::scan::{is_editable, is_frame_source, is_video};
 use super::thumbs::decode_frames;
 use crate::{
     Back, Edit, MoveToRecycleBin, Next, NextFrame, Pick, Prev, PrevFrame, Rate0, Rate1, Rate2,
@@ -15,10 +14,10 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::DropdownMenu;
-use gpui_kit::component::slider::Slider;
+use gpui_kit::component::slider::{Slider, SliderState};
 use gpui_kit::component::{Disableable, Selectable};
 use gpui_kit::{
-    Anchor, AppContext, Bounds, Context, Div, Focusable, InteractiveElement, IntoElement,
+    Anchor, AppContext, Bounds, Context, Div, Entity, Focusable, InteractiveElement, IntoElement,
     MouseButton, ParentElement, Pixels, Point, Size, Styled, StyledImage, Window, div, image_cache,
     img, point, px, relative, rgb, rgba, size,
 };
@@ -33,6 +32,7 @@ impl PixoraApp {
             .to_string_lossy()
             .into_owned();
         let editable = path.as_ref().is_some_and(|path| is_editable(path));
+        let is_video_path = path.as_ref().is_some_and(|path| is_video(path));
         let mark = path
             .as_ref()
             .map(|path| self.marks.get(path))
@@ -97,15 +97,23 @@ impl PixoraApp {
                         this.toggle_info(cx);
                     })),
             );
-            toolbar = toolbar.child(
+            toolbar = toolbar.child(if is_video_path {
+                Button::new("trim")
+                    .icon(IconName::Scissors)
+                    .label("Trim")
+                    .ghost()
+                    .on_dark(cx)
+                    .disabled(self.video_duration() <= 0.0 || self.trim_task.is_some())
+                    .on_click(cx.listener(|this, _, window, cx| this.begin_trim(window, cx)))
+            } else {
                 Button::new("edit")
                     .icon(IconName::Pencil)
                     .label("Edit")
                     .ghost()
                     .on_dark(cx)
                     .disabled(!editable)
-                    .on_click(cx.listener(|this, _, _, cx| this.enter_editor(cx))),
-            );
+                    .on_click(cx.listener(|this, _, _, cx| this.enter_editor(cx)))
+            });
             toolbar = toolbar.child(
                 Button::new("fullscreen")
                     .icon(IconName::Fullscreen)
@@ -131,7 +139,10 @@ impl PixoraApp {
                             let paths = std::slice::from_ref(path);
                             menu = convert_submenu(menu, &view, paths, window, cx);
                             menu = menu.item(strip_item(&view, window, paths));
-                            menu = menu.item(wallpaper_item(&view, window, path)).separator();
+                            if !is_video(path) {
+                                menu = menu.item(wallpaper_item(&view, window, path));
+                            }
+                            menu = menu.separator();
                             menu = path_items(menu, path).separator();
                         }
                         menu.menu("Refresh", Box::new(Refresh))
@@ -144,12 +155,20 @@ impl PixoraApp {
 
         let viewport = window.viewport_size();
         let info_width = if self.show_info { 300.0 } else { 0.0 };
-        let chrome_height = if self.fullscreen { 0.0 } else { 88.0 };
+        let chrome_height = if self.fullscreen {
+            0.0
+        } else {
+            88.0 + if is_video_path { 36.0 } else { 0.0 }
+                + if self.trim.is_some() { 44.0 } else { 0.0 }
+        };
         let area_size = size(
             px((f32::from(viewport.width) - info_width).max(1.0)),
             px((f32::from(viewport.height) - chrome_height).max(1.0)),
         );
         self.viewer_area = area_size;
+        if is_video_path {
+            self.sync_video_sliders(window, cx);
+        }
         let percent = (self.effective_zoom() * 100.0).clamp(1.0, MAX_ZOOM * 100.0);
         if (self.zoom_slider.read(cx).value().start() - percent).abs() > 0.5 {
             self.zoom_slider
@@ -168,35 +187,46 @@ impl PixoraApp {
         let mut area = div().flex_1().relative().overflow_hidden();
 
         if let Some(path) = path {
-            let picture = if is_frame_source(&path) {
-                self.ensure_animation(&path, cx);
-                match &self.animation {
-                    Some(Ok(frames)) => {
-                        img(frames.images[self.frame.min(frames.images.len() - 1)].clone())
-                            .size_full()
-                            .into_any_element()
-                    }
-                    Some(Err(_)) => "Cannot display this file".into_any_element(),
-                    None => div().into_any_element(), // decoding; usually well under a second
-                }
+            if is_video(&path) {
+                area = area.child(self.render_video_surface(
+                    &path,
+                    fit,
+                    area_size,
+                    window.scale_factor(),
+                    cx,
+                ));
             } else {
-                self.release_animation();
-                img(path)
-                    .size_full()
-                    .with_fallback(|| "Cannot display this file".into_any_element())
-                    .into_any_element()
-            };
-            area = area.child(
-                image_cache(self.viewer_cache.clone()).size_full().child(
-                    div()
-                        .absolute()
-                        .left(fit.origin.x)
-                        .top(fit.origin.y)
-                        .w(fit.size.width)
-                        .h(fit.size.height)
-                        .child(picture),
-                ),
-            );
+                self.release_video();
+                let picture = if is_frame_source(&path) {
+                    self.ensure_animation(&path, cx);
+                    match &self.animation {
+                        Some(Ok(frames)) => {
+                            img(frames.images[self.frame.min(frames.images.len() - 1)].clone())
+                                .size_full()
+                                .into_any_element()
+                        }
+                        Some(Err(_)) => "Cannot display this file".into_any_element(),
+                        None => div().into_any_element(), // decoding; usually well under a second
+                    }
+                } else {
+                    self.release_animation();
+                    img(path)
+                        .size_full()
+                        .with_fallback(|| "Cannot display this file".into_any_element())
+                        .into_any_element()
+                };
+                area = area.child(
+                    image_cache(self.viewer_cache.clone()).size_full().child(
+                        div()
+                            .absolute()
+                            .left(fit.origin.x)
+                            .top(fit.origin.y)
+                            .w(fit.size.width)
+                            .h(fit.size.height)
+                            .child(picture),
+                    ),
+                );
+            }
         } else {
             area = area.child(
                 div()
@@ -285,6 +315,12 @@ impl PixoraApp {
             content = content.child(self.render_info_panel());
         }
         root = root.child(content);
+        if !self.fullscreen && is_video_path {
+            if self.trim.is_some() {
+                root = root.child(self.render_trim_row(cx));
+            }
+            root = root.child(self.render_seek_row(cx));
+        }
 
         if !self.fullscreen {
             let mut strip = div()
@@ -334,7 +370,9 @@ impl PixoraApp {
             );
             strip = strip.child(div().flex_1());
             let n = self.frame_count();
-            if n > 1 {
+            if is_video_path {
+                strip = self.video_controls(strip, cx);
+            } else if n > 1 {
                 strip = strip
                     .child(
                         Button::new("frame-prev")
@@ -432,56 +470,7 @@ impl PixoraApp {
                             this.zoom_out(1.25, point(px(0.0), px(0.0)), cx)
                         })),
                 )
-                .child(
-                    // The stock slider has a fixed 16 px thumb in the accent colour; draw our own
-                    // track and thumb and keep the stock slider on top, invisible, for input.
-                    div()
-                        .relative()
-                        .w(px(80.0))
-                        .h(px(24.0))
-                        .flex_none()
-                        .child(
-                            div()
-                                .absolute()
-                                .top(px(10.5))
-                                .left(px(0.0))
-                                .right(px(0.0))
-                                .h(px(3.0))
-                                .rounded_full()
-                                .bg(rgb(0x3f3f46)),
-                        )
-                        .child(
-                            div()
-                                .absolute()
-                                .top(px(10.5))
-                                .left(px(0.0))
-                                .w(relative(thumb_at))
-                                .h(px(3.0))
-                                .rounded_full()
-                                .bg(rgb(0xe4e4e7)),
-                        )
-                        .child(
-                            div()
-                                .absolute()
-                                .top(px(6.0))
-                                .left(relative(thumb_at))
-                                .ml(px(-6.0))
-                                .size(px(12.0))
-                                .p(px(2.0))
-                                .rounded_full()
-                                .bg(rgb(0xffffff))
-                                .child(div().size_full().rounded_full().bg(rgb(0x71717a))),
-                        )
-                        .child(
-                            Slider::new(&self.zoom_slider)
-                                .horizontal()
-                                .absolute()
-                                .top(px(0.0))
-                                .left(px(0.0))
-                                .size_full()
-                                .opacity(0.0),
-                        ),
-                )
+                .child(slider_track(&self.zoom_slider, thumb_at).w(px(80.0)))
                 .child(
                     Button::new("zoom-in")
                         .icon(IconName::ZoomIn)
@@ -613,6 +602,11 @@ impl PixoraApp {
 
     pub(super) fn on_back(&mut self, _: &Back, window: &mut Window, cx: &mut Context<Self>) {
         if self.editor_is_saving() {
+            if self.trim.is_some() {
+                self.trim = None;
+                cx.notify();
+                return;
+            }
             return;
         }
         if matches!(&self.screen, Screen::Editor(_)) {
@@ -632,6 +626,7 @@ impl PixoraApp {
         self.screen = Screen::Gallery;
         self.reset_view();
         self.release_animation();
+        self.release_video();
         if let Some(folder) = &self.folder {
             self.title = format!(
                 "Pixora — {}",
@@ -756,15 +751,27 @@ impl PixoraApp {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.toggle_playback(cx);
+        if self.video.is_some() {
+            self.toggle_video_playback(cx);
+        } else {
+            self.toggle_playback(cx);
+        }
     }
 
     pub(super) fn on_next_frame(&mut self, _: &NextFrame, _: &mut Window, cx: &mut Context<Self>) {
-        self.step_frame(true, cx);
+        if self.video.is_some() {
+            self.step_video(true, cx);
+        } else {
+            self.step_frame(true, cx);
+        }
     }
 
     pub(super) fn on_prev_frame(&mut self, _: &PrevFrame, _: &mut Window, cx: &mut Context<Self>) {
-        self.step_frame(false, cx);
+        if self.video.is_some() {
+            self.step_video(false, cx);
+        } else {
+            self.step_frame(false, cx);
+        }
     }
 
     /// Starts decoding `path` once; replacing the task cancels a stale decode.
@@ -773,6 +780,7 @@ impl PixoraApp {
             return;
         }
         self.release_animation();
+        self.release_video();
         self.animation_path = Some(path.to_path_buf());
         let task_path = path.to_path_buf();
         self.animation_task = Some(cx.spawn(async move |this, cx| {
@@ -940,6 +948,68 @@ impl PixoraApp {
         self.set_flag(next, next != Flag::None, Some(window), cx);
     }
 }
+
+/// The stock slider has a fixed 16 px thumb in the accent colour; draw our own track and thumb and
+/// keep the stock slider on top, invisible, for input. `thumb_at` is the position in 0..=1.
+pub(super) fn slider_track(slider: &Entity<SliderState>, thumb_at: f32) -> Div {
+    slider_span(slider, 0.0, thumb_at, &[thumb_at])
+}
+
+/// The same look for a two-thumb range slider, with the selected span filled.
+pub(super) fn range_track(slider: &Entity<SliderState>, from: f32, to: f32) -> Div {
+    slider_span(slider, from, to, &[from, to])
+}
+
+fn slider_span(slider: &Entity<SliderState>, fill_from: f32, fill_to: f32, thumbs: &[f32]) -> Div {
+    let mut track = div()
+        .relative()
+        .h(px(24.0))
+        .flex_none()
+        .child(
+            div()
+                .absolute()
+                .top(px(10.5))
+                .left(px(0.0))
+                .right(px(0.0))
+                .h(px(3.0))
+                .rounded_full()
+                .bg(rgb(0x3f3f46)),
+        )
+        .child(
+            div()
+                .absolute()
+                .top(px(10.5))
+                .left(relative(fill_from))
+                .w(relative(fill_to - fill_from))
+                .h(px(3.0))
+                .rounded_full()
+                .bg(rgb(0xe4e4e7)),
+        );
+    for at in thumbs {
+        track = track.child(
+            div()
+                .absolute()
+                .top(px(6.0))
+                .left(relative(*at))
+                .ml(px(-6.0))
+                .size(px(12.0))
+                .p(px(2.0))
+                .rounded_full()
+                .bg(rgb(0xffffff))
+                .child(div().size_full().rounded_full().bg(rgb(0x71717a))),
+        );
+    }
+    track.child(
+        Slider::new(slider)
+            .horizontal()
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .size_full()
+            .opacity(0.0),
+    )
+}
+
 /// Next/previous entry in `visible` order; falls back to file order when `current` is filtered out.
 fn neighbor(visible: &[usize], current: usize, next: bool) -> Option<usize> {
     match visible.iter().position(|&i| i == current) {

@@ -4,6 +4,7 @@ use std::path::Path;
 
 use anyhow::Result;
 use exif::{Exif, Field, Reader, Tag, Value};
+use image::DynamicImage;
 
 use crate::thumbs::decode_oriented;
 
@@ -27,6 +28,22 @@ pub fn read_info(path: &Path) -> Result<PhotoInfo> {
         "Size",
         format!("{:.1} MB", metadata.len() as f64 / 1_000_000.0),
     ));
+    if crate::scan::is_video(path) {
+        let probe = crate::video::probe(path)?;
+        let (width, height) = probe.display_size();
+        rows.push(("Dimensions", format!("{width} × {height}")));
+        rows.push(("Duration", crate::video::format_time(probe.duration)));
+        rows.push((
+            "Video",
+            match probe.frame_rate {
+                Some(fps) => format!("{} · {fps:.2} fps", probe.video_codec),
+                None => probe.video_codec.to_string(),
+            },
+        ));
+        rows.push(("Audio", probe.audio_codec.unwrap_or("None").to_string()));
+        let histogram = luma_histogram(crate::video::thumbnail(path, 512)?);
+        return Ok(PhotoInfo { rows, histogram });
+    }
     let (width, height) = crate::thumbs::read_dimensions(path)?;
     rows.push(("Dimensions", format!("{width} × {height}")));
 
@@ -81,8 +98,13 @@ pub fn read_info(path: &Path) -> Result<PhotoInfo> {
         }
     }
 
+    let histogram = luma_histogram(decode_oriented(path)?);
+
+    Ok(PhotoInfo { rows, histogram })
+}
+
+fn luma_histogram(image: DynamicImage) -> [u32; 64] {
     let mut histogram = [0; 64];
-    let image = decode_oriented(path)?;
     let rgb = if image.width() > 512 || image.height() > 512 {
         image.thumbnail(512, 512)
     } else {
@@ -95,8 +117,7 @@ pub fn read_info(path: &Path) -> Result<PhotoInfo> {
                 / 1000;
         histogram[(luma >> 2) as usize] += 1;
     }
-
-    Ok(PhotoInfo { rows, histogram })
+    histogram
 }
 
 fn field(exif: &Exif, tag: Tag) -> Option<&Field> {
