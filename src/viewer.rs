@@ -154,12 +154,19 @@ impl PixoraApp {
         }
 
         let viewport = window.viewport_size();
+        let tracks_row = is_video_path
+            && self.show_tracks
+            && self
+                .video
+                .as_ref()
+                .is_some_and(|video| video.status.audio_tracks >= 2);
         let info_width = if self.show_info { 300.0 } else { 0.0 };
         let chrome_height = if self.fullscreen {
             0.0
         } else {
             88.0 + if is_video_path { 36.0 } else { 0.0 }
                 + if self.trim.is_some() { 44.0 } else { 0.0 }
+                + if tracks_row { 44.0 } else { 0.0 }
         };
         let area_size = size(
             px((f32::from(viewport.width) - info_width).max(1.0)),
@@ -316,6 +323,9 @@ impl PixoraApp {
         }
         root = root.child(content);
         if !self.fullscreen && is_video_path {
+            if tracks_row {
+                root = root.child(self.render_tracks_row(cx));
+            }
             if self.trim.is_some() {
                 root = root.child(self.render_trim_row(cx));
             }

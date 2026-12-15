@@ -359,6 +359,15 @@ impl Notification {
         cx.emit(DismissRequest);
     }
 
+    /// Takes `next`'s content but keeps this toast's place and enter/exit state.
+    fn replace_content(&mut self, next: Notification) {
+        let status = self.transition_status;
+        *self = Notification {
+            transition_status: status,
+            ..next
+        };
+    }
+
     fn begin_close(&mut self, cx: &mut Context<Self>) {
         if self.transition_status != ToastTransitionStatus::Ending {
             self.transition_status = ToastTransitionStatus::Ending;
@@ -849,6 +858,46 @@ impl NotificationList {
         let id = notification.id.clone();
         let autohide = notification.autohide;
         let window_id = window.window_handle().window_id();
+
+        // A same-id toast with no autohide timer (a progress toast) is still on screen: swap the
+        // content in place. Replacing the entity would restart the enter animation on every
+        // update, which flashes.
+        let live = if self.autohide_ids.contains(&id) {
+            None
+        } else {
+            self.notifications
+                .iter()
+                .find(|(existing, _, status)| {
+                    **existing == id && *status != ToastTransitionStatus::Ending
+                })
+                .map(|(_, note, _)| note.clone())
+        };
+        if let Some(live) = live {
+            live.update(cx, |live, cx| {
+                live.replace_content(notification);
+                cx.notify();
+            });
+            if autohide {
+                // shortcut: this countdown does not pause while the stack is hovered; the
+                // manager's own timer cannot be armed for an entry that is already mounted.
+                cx.spawn_in(window, async move |view, cx| {
+                    cx.background_executor().timer(Duration::from_secs(5)).await;
+                    let _ = view.update_in(cx, |view, window, cx| {
+                        let current = view
+                            .notifications
+                            .get(&id)
+                            .filter(|note| **note == live && note.read(cx).autohide)
+                            .cloned();
+                        if let Some(note) = current {
+                            note.update(cx, |note, cx| note.dismiss(window, cx));
+                        }
+                    });
+                })
+                .detach();
+            }
+            cx.notify();
+            return;
+        }
 
         let notification = cx.new(|_| notification);
 

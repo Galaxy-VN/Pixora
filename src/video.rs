@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
 use image::{DynamicImage, RgbaImage};
@@ -25,9 +25,10 @@ use windows::Win32::Graphics::Dxgi::IDXGIAdapter;
 use windows::Win32::Media::MediaFoundation::{
     CLSID_MFMediaEngineClassFactory, IMF2DBuffer, IMFAttributes, IMFMediaEngine,
     IMFMediaEngineClassFactory, IMFMediaEngineEx, IMFMediaEngineNotify, IMFMediaEngineNotify_Impl,
-    IMFSourceReader, MF_E_INVALIDMEDIATYPE, MF_E_TOPO_CODEC_NOT_FOUND, MF_MEDIA_ENGINE_CALLBACK,
-    MF_MEDIA_ENGINE_DXGI_MANAGER, MF_MEDIA_ENGINE_ERR_DECODE,
-    MF_MEDIA_ENGINE_ERR_SRC_NOT_SUPPORTED, MF_MEDIA_ENGINE_EVENT_ERROR,
+    IMFSourceReader, MF_E_INVALIDMEDIATYPE, MF_E_INVALIDSTREAMNUMBER, MF_E_TOPO_CODEC_NOT_FOUND,
+    MF_MEDIA_ENGINE_AUDIOONLY, MF_MEDIA_ENGINE_CALLBACK, MF_MEDIA_ENGINE_DXGI_MANAGER,
+    MF_MEDIA_ENGINE_ERR_DECODE, MF_MEDIA_ENGINE_ERR_SRC_NOT_SUPPORTED,
+    MF_MEDIA_ENGINE_EVENT_CANPLAY, MF_MEDIA_ENGINE_EVENT_ERROR,
     MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA, MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT,
     MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
     MF_MT_VIDEO_ROTATION, MF_PD_DURATION, MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING,
@@ -35,8 +36,8 @@ use windows::Win32::Media::MediaFoundation::{
     MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_MEDIASOURCE,
     MF_SOURCE_READERF_ENDOFSTREAM, MF_VERSION, MFARGB, MFAudioFormat_AAC, MFAudioFormat_MP3,
     MFAudioFormat_Opus, MFCreateAttributes, MFCreateDXGIDeviceManager, MFCreateMediaType,
-    MFCreateSourceReaderFromURL, MFMediaType_Video, MFSTARTUP_FULL, MFShutdown, MFStartup,
-    MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_RGB32,
+    MFCreateSourceReaderFromURL, MFMediaType_Audio, MFMediaType_Video, MFSTARTUP_FULL, MFShutdown,
+    MFStartup, MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_RGB32,
     MFVideoFormat_VP80, MFVideoFormat_VP90, MFVideoNormalizedRect,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
@@ -185,6 +186,31 @@ pub(crate) fn open_reader(
 ) -> Result<IMFSourceReader> {
     // SAFETY: the HSTRING outlives the call.
     Ok(unsafe { MFCreateSourceReaderFromURL(&mf_url(path), attributes)? })
+}
+
+/// Stream indices of every track of one kind (`MFMediaType_Audio`, …), in file order. Source
+/// Reader indices are positions in the presentation descriptor, the same indices
+/// `IMFMediaEngineEx` stream selection uses.
+pub(crate) fn streams(reader: &IMFSourceReader, kind: GUID) -> Vec<u32> {
+    let mut found = Vec::new();
+    // SAFETY: read-only queries on the live reader.
+    unsafe {
+        for index in 0..64 {
+            match reader.GetNativeMediaType(index, 0) {
+                Ok(media) => {
+                    if media
+                        .GetGUID(&MF_MT_MAJOR_TYPE)
+                        .is_ok_and(|major| major == kind)
+                    {
+                        found.push(index);
+                    }
+                }
+                Err(error) if error.code() == MF_E_INVALIDSTREAMNUMBER => break,
+                Err(_) => {}
+            }
+        }
+    }
+    found
 }
 
 pub fn probe(path: &Path) -> Result<Probe> {
@@ -396,15 +422,25 @@ pub struct PlayerStatus {
     pub paused: bool,
     pub ended: bool,
     pub has_audio: bool,
+    /// Audio tracks that play: the main one plus every extra engine; 0 without audio.
+    pub audio_tracks: usize,
     pub error: Option<String>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct PlayerSettings {
     pub autoplay: bool,
     pub volume: f64,
     pub muted: bool,
     pub looping: bool,
+    /// Gain of audio track k, 0..=1, with the track's mute already applied; missing means 1.
+    pub track_gains: Vec<f64>,
+}
+
+impl PlayerSettings {
+    fn gain(&self, track: usize) -> f64 {
+        self.track_gains.get(track).copied().unwrap_or(1.0)
+    }
 }
 
 enum Command {
@@ -413,6 +449,7 @@ enum Command {
     Seek(f64),
     Step(bool),
     Volume(f64),
+    TrackVolume(usize, f64),
     Muted(bool),
     Looping(bool),
     View(VideoView),
@@ -420,12 +457,14 @@ enum Command {
     Shutdown,
 }
 
+type Events = Arc<Mutex<Vec<(u32, usize)>>>;
+
 #[derive(Default)]
 struct Shared {
     status: Mutex<PlayerStatus>,
     frame: Mutex<Option<VideoFrame>>,
     grab: Mutex<Option<Result<PathBuf, String>>>,
-    events: Mutex<Vec<(u32, usize)>>,
+    events: Events,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -448,7 +487,7 @@ impl Player {
         let thread = std::thread::Builder::new()
             .name("pixora-video".into())
             .spawn(move || {
-                if let Err(error) = work(&path, settings, &receiver, &worker_shared) {
+                if let Err(error) = work(&path, &settings, &receiver, &worker_shared) {
                     lock(&worker_shared.status).error = Some(format!("{error:#}"));
                 }
             })
@@ -486,6 +525,10 @@ impl Player {
 
     pub fn set_volume(&self, volume: f64) {
         self.send(Command::Volume(volume));
+    }
+
+    pub fn set_track_volume(&self, track: usize, gain: f64) {
+        self.send(Command::TrackVolume(track, gain));
     }
 
     pub fn set_muted(&self, muted: bool) {
@@ -537,13 +580,93 @@ impl Drop for Player {
 
 #[implement(IMFMediaEngineNotify)]
 struct Notify {
-    shared: Arc<Shared>,
+    events: Events,
 }
 
 impl IMFMediaEngineNotify_Impl for Notify_Impl {
     fn EventNotify(&self, event: u32, param1: usize, _param2: u32) -> windows::core::Result<()> {
-        lock(&self.shared.events).push((event, param1));
+        lock(&self.events).push((event, param1));
         Ok(())
+    }
+}
+
+/// An audio-only Media Engine that plays one more audio track of the same file.
+struct Extra {
+    engine: IMFMediaEngine,
+    extended: IMFMediaEngineEx,
+    stream: u32,
+    events: Events,
+    ready: bool,
+    selected: bool,
+    failed: bool,
+    last_resync: Instant,
+}
+
+fn open_extra(
+    factory: &IMFMediaEngineClassFactory,
+    source: &BSTR,
+    stream: u32,
+    volume: f64,
+    settings: &PlayerSettings,
+) -> Result<Extra> {
+    let events = Events::default();
+    let notify: IMFMediaEngineNotify = Notify {
+        events: events.clone(),
+    }
+    .into();
+    let attributes = attributes(1)?;
+    // SAFETY: calls on fresh COM objects owned here; `work` shuts the engine down.
+    unsafe {
+        attributes.SetUnknown(&MF_MEDIA_ENGINE_CALLBACK, &notify)?;
+        let engine = factory.CreateInstance(MF_MEDIA_ENGINE_AUDIOONLY.0 as u32, &attributes)?;
+        engine.SetVolume(volume)?;
+        engine.SetMuted(settings.muted)?;
+        engine.SetLoop(settings.looping)?;
+        engine.SetSource(source)?;
+        Ok(Extra {
+            extended: engine.cast()?,
+            engine,
+            stream,
+            events,
+            ready: false,
+            selected: false,
+            failed: false,
+            last_resync: Instant::now(),
+        })
+    }
+}
+
+/// The audio track indices and the engines that play all but the first of them.
+struct Tracks {
+    audio: Vec<u32>,
+    extras: Vec<Extra>,
+}
+
+impl Tracks {
+    fn playing(&self) -> impl Iterator<Item = &Extra> {
+        self.extras.iter().filter(|e| e.ready && !e.failed)
+    }
+
+    fn settled(&self) -> bool {
+        self.extras.iter().all(|e| e.ready || e.failed)
+    }
+
+    /// Engine 0 is `main`, engine k >= 1 is the k-th extra.
+    fn engine<'a>(&'a self, main: &'a IMFMediaEngine, track: usize) -> Option<&'a IMFMediaEngine> {
+        match track {
+            0 => Some(main),
+            k => self.extras.get(k - 1).map(|extra| &extra.engine),
+        }
+    }
+
+    fn play(&self, main: &IMFMediaEngine) {
+        // SAFETY: calls on live engines; a failed start is reported through the engine's events.
+        unsafe {
+            let _ = main.Play();
+            for extra in self.playing() {
+                let _ = extra.engine.Play();
+            }
+        }
     }
 }
 
@@ -685,23 +808,27 @@ fn capture(
 
 fn work(
     path: &Path,
-    settings: PlayerSettings,
+    settings: &PlayerSettings,
     commands: &mpsc::Receiver<Command>,
     shared: &Arc<Shared>,
 ) -> Result<()> {
     let _mf = mf_init()?;
+    let audio = open_reader(path, None)
+        .map(|reader| streams(&reader, MFMediaType_Audio))
+        .unwrap_or_default();
+    let source = BSTR::from(crate::app::display_path(path));
     let (device, context) = create_device()?;
 
     let mut token = 0u32;
     let mut manager = None;
     let attributes = attributes(3)?;
     let notify: IMFMediaEngineNotify = Notify {
-        shared: shared.clone(),
+        events: shared.events.clone(),
     }
     .into();
-    // SAFETY: all calls are on live COM objects owned by this function; the engine is shut down
+    // SAFETY: all calls are on live COM objects owned by this function; the engines are shut down
     // before they are released.
-    let engine: IMFMediaEngine = unsafe {
+    let (factory, engine) = unsafe {
         MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
         let manager = manager.ok_or_else(|| anyhow!("No DXGI device manager"))?;
         manager.ResetDevice(&device, token)?;
@@ -713,11 +840,54 @@ fn work(
         )?;
         let factory: IMFMediaEngineClassFactory =
             CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER)?;
-        factory.CreateInstance(0, &attributes)?
+        let engine: IMFMediaEngine = factory.CreateInstance(0, &attributes)?;
+        (factory, engine)
     };
-    let result = play(&engine, &context, &device, path, settings, commands, shared);
-    // SAFETY: stops the engine's worker threads before its device is dropped.
+    // SAFETY: calls on the live engine.
+    let started = unsafe {
+        engine
+            .SetVolume(settings.volume * settings.gain(0))
+            .and_then(|()| engine.SetMuted(settings.muted))
+            .and_then(|()| engine.SetLoop(settings.looping))
+            .and_then(|()| engine.SetSource(&source))
+    };
+    // An extra that cannot open only costs its own track.
+    let extras = if started.is_ok() {
+        audio
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter_map(|(k, &stream)| {
+                open_extra(
+                    &factory,
+                    &source,
+                    stream,
+                    settings.volume * settings.gain(k),
+                    settings,
+                )
+                .ok()
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut tracks = Tracks { audio, extras };
+    let result = started.map_err(anyhow::Error::from).and_then(|()| {
+        play(
+            &engine,
+            &mut tracks,
+            &(device, context),
+            path,
+            settings,
+            commands,
+            shared,
+        )
+    });
+    // SAFETY: stops the engines' worker threads before the device is dropped.
     unsafe {
+        for extra in &tracks.extras {
+            let _ = extra.engine.Shutdown();
+        }
         let _ = engine.Shutdown();
     }
     result
@@ -725,22 +895,19 @@ fn work(
 
 fn play(
     engine: &IMFMediaEngine,
-    context: &ID3D11DeviceContext,
-    device: &ID3D11Device,
+    tracks: &mut Tracks,
+    (device, context): &(ID3D11Device, ID3D11DeviceContext),
     path: &Path,
-    settings: PlayerSettings,
+    settings: &PlayerSettings,
     commands: &mpsc::Receiver<Command>,
     shared: &Arc<Shared>,
 ) -> Result<()> {
     let extended: IMFMediaEngineEx = engine.cast()?;
-    let source = BSTR::from(crate::app::display_path(path));
-    // SAFETY: all calls are on the live engine; the loop below only reads plain values from it.
-    unsafe {
-        engine.SetVolume(settings.volume)?;
-        engine.SetMuted(settings.muted)?;
-        engine.SetLoop(settings.looping)?;
-        engine.SetSource(&source)?;
-    }
+    let mut gains: Vec<f64> = (0..=tracks.extras.len())
+        .map(|k| settings.gain(k))
+        .collect();
+    let mut master = settings.volume;
+    let mut pending_play: Option<Instant> = None;
 
     let mut view: Option<VideoView> = None;
     let mut view_dirty = false;
@@ -750,19 +917,61 @@ fn play(
         match commands.recv_timeout(Duration::from_millis(5)) {
             Ok(Command::Shutdown) | Err(RecvTimeoutError::Disconnected) => return Ok(()),
             Err(RecvTimeoutError::Timeout) => {}
-            // SAFETY: calls on the live engine; failures (e.g. seeking before load) are harmless.
+            // SAFETY: calls on the live engines; failures (e.g. seeking before load) are harmless.
             Ok(command) => unsafe {
                 match command {
-                    Command::Play => drop(engine.Play()),
-                    Command::Pause => drop(engine.Pause()),
-                    Command::Seek(seconds) => drop(engine.SetCurrentTime(seconds)),
+                    Command::Play => {
+                        pending_play = None;
+                        tracks.play(engine);
+                    }
+                    Command::Pause => {
+                        pending_play = None;
+                        let _ = engine.Pause();
+                        for extra in tracks.playing() {
+                            let _ = extra.engine.Pause();
+                        }
+                    }
+                    Command::Seek(seconds) => {
+                        let _ = engine.SetCurrentTime(seconds);
+                        for extra in tracks.playing() {
+                            let _ = extra.engine.SetCurrentTime(seconds);
+                        }
+                    }
                     Command::Step(forward) => {
                         let _ = engine.Pause();
+                        for extra in tracks.playing() {
+                            let _ = extra.engine.Pause();
+                        }
                         let _ = extended.FrameStep(forward);
                     }
-                    Command::Volume(volume) => drop(engine.SetVolume(volume)),
-                    Command::Muted(muted) => drop(engine.SetMuted(muted)),
-                    Command::Looping(looping) => drop(engine.SetLoop(looping)),
+                    Command::Volume(volume) => {
+                        master = volume;
+                        for (k, gain) in gains.iter().enumerate() {
+                            if let Some(track) = tracks.engine(engine, k) {
+                                let _ = track.SetVolume(master * gain);
+                            }
+                        }
+                    }
+                    Command::TrackVolume(k, gain) => {
+                        if let Some(slot) = gains.get_mut(k) {
+                            *slot = gain;
+                            if let Some(track) = tracks.engine(engine, k) {
+                                let _ = track.SetVolume(master * gain);
+                            }
+                        }
+                    }
+                    Command::Muted(muted) => {
+                        let _ = engine.SetMuted(muted);
+                        for extra in &tracks.extras {
+                            let _ = extra.engine.SetMuted(muted);
+                        }
+                    }
+                    Command::Looping(looping) => {
+                        let _ = engine.SetLoop(looping);
+                        for extra in &tracks.extras {
+                            let _ = extra.engine.SetLoop(looping);
+                        }
+                    }
                     Command::View(next) => {
                         view = Some(next);
                         view_dirty = true;
@@ -782,13 +991,20 @@ fn play(
         }
 
         let events = std::mem::take(&mut *lock(&shared.events));
-        // SAFETY: calls on the live engine.
+        // SAFETY: calls on the live engines.
         unsafe {
             for (event, code) in events {
                 if event == MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA.0 as u32 {
                     let (mut width, mut height) = (0u32, 0u32);
                     let _ = engine.GetNativeVideoSize(Some(&mut width), Some(&mut height));
                     let duration = engine.GetDuration();
+                    if tracks.audio.len() >= 2 {
+                        // Pin the main engine to the first track; the extras play the others.
+                        for &i in &tracks.audio {
+                            let _ = extended.SetStreamSelection(i, i == tracks.audio[0]);
+                        }
+                        let _ = extended.ApplyStreamSelections();
+                    }
                     let mut status = lock(&shared.status);
                     if !engine.HasVideo().as_bool() {
                         status.error = Some("No video track".into());
@@ -797,10 +1013,19 @@ fn play(
                     status.height = height;
                     status.duration = if duration.is_finite() { duration } else { 0.0 };
                     status.has_audio = engine.HasAudio().as_bool();
+                    status.audio_tracks = if status.has_audio {
+                        1 + tracks.extras.len()
+                    } else {
+                        0
+                    };
                     status.loaded = true;
                     drop(status);
                     if settings.autoplay {
-                        let _ = engine.Play();
+                        if tracks.settled() {
+                            tracks.play(engine);
+                        } else {
+                            pending_play = Some(Instant::now());
+                        }
                     }
                 } else if event == MF_MEDIA_ENGINE_EVENT_ERROR.0 as u32 {
                     let message = if code == MF_MEDIA_ENGINE_ERR_SRC_NOT_SUPPORTED.0 as usize
@@ -814,12 +1039,47 @@ fn play(
                     lock(&shared.status).error = Some(message);
                 }
             }
+
+            for extra in &mut tracks.extras {
+                for (event, _) in std::mem::take(&mut *lock(&extra.events)) {
+                    if event == MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA.0 as u32 {
+                        let streams = extra.extended.GetNumberOfStreams().unwrap_or(0);
+                        for i in 0..streams {
+                            let _ = extra.extended.SetStreamSelection(i, i == extra.stream);
+                        }
+                        let _ = extra.extended.ApplyStreamSelections();
+                        extra.selected = true;
+                    } else if event == MF_MEDIA_ENGINE_EVENT_CANPLAY.0 as u32
+                        && extra.selected
+                        && !extra.ready
+                    {
+                        // Seeking before the engine can play blocks it for good.
+                        let at = engine.GetCurrentTime();
+                        if at > 0.0 {
+                            let _ = extra.engine.SetCurrentTime(at);
+                        }
+                        extra.ready = true;
+                    } else if event == MF_MEDIA_ENGINE_EVENT_ERROR.0 as u32 {
+                        extra.failed = true;
+                    }
+                }
+            }
+            if pending_play.is_some_and(|since| tracks.settled() || since.elapsed().as_secs() >= 2)
+            {
+                pending_play = None;
+                tracks.play(engine);
+            }
+
             let mut status = lock(&shared.status);
             status.position = engine.GetCurrentTime();
             status.paused = engine.IsPaused().as_bool();
             status.ended = engine.IsEnded().as_bool();
             let ready = status.loaded && status.error.is_none();
             drop(status);
+
+            if ready && !engine.IsSeeking().as_bool() {
+                mirror(engine, &mut tracks.extras);
+            }
 
             let Some(current) = view.filter(|_| ready) else {
                 continue;
@@ -851,6 +1111,46 @@ fn play(
                     last_pts = pts;
                 }
                 view_dirty = false;
+            }
+        }
+    }
+}
+
+/// Keeps the extra audio engines playing, paused and positioned like the main engine.
+fn mirror(main: &IMFMediaEngine, extras: &mut [Extra]) {
+    let running = |engine: &IMFMediaEngine| {
+        // SAFETY: plain state reads on a live engine.
+        unsafe { !engine.IsPaused().as_bool() && !engine.IsEnded().as_bool() }
+    };
+    // SAFETY: calls on live engines; a failed seek or start is retried on the next pass.
+    unsafe {
+        let main_running = running(main);
+        let main_at = main.GetCurrentTime();
+        for extra in extras.iter_mut().filter(|e| e.ready && !e.failed) {
+            if extra.engine.IsSeeking().as_bool() {
+                continue;
+            }
+            let drift = (extra.engine.GetCurrentTime() - main_at).abs();
+            let extra_running = running(&extra.engine);
+            if main_running && !extra_running {
+                let length = extra.engine.GetDuration();
+                // A shorter track has finished; leave it silent.
+                if !(length.is_finite() && main_at >= length - 0.05) {
+                    let _ = extra.engine.SetCurrentTime(main_at);
+                    let _ = extra.engine.Play();
+                }
+            } else if !main_running && extra_running {
+                let _ = extra.engine.Pause();
+            } else if !main_running && drift > 0.1 {
+                // Audio frames are ~20 ms, so a tighter bound would re-seek forever.
+                let _ = extra.engine.SetCurrentTime(main_at);
+            } else if main_running
+                && drift > 0.2
+                && extra.last_resync.elapsed() >= Duration::from_secs(1)
+            {
+                // shortcut: engines share the audio device clock, so only real stalls drift; resyncing smaller offsets would stutter. Tighten if users report echo.
+                let _ = extra.engine.SetCurrentTime(main_at);
+                extra.last_resync = Instant::now();
             }
         }
     }
@@ -936,6 +1236,46 @@ mod tests {
         let rgb = image.to_rgb8();
         let black = rgb.pixels().filter(|p| p.0.iter().all(|c| *c < 8)).count();
         assert!(black * 4 < rgb.pixels().len(), "mostly black: {black}");
+    }
+
+    #[test]
+    fn counts_every_audio_track() {
+        let _mf = mf_init().unwrap();
+        let count = |name: &str| {
+            streams(
+                &open_reader(&fixture(name), None).unwrap(),
+                MFMediaType_Audio,
+            )
+            .len()
+        };
+        assert_eq!(count("tiny-2audio.mp4"), 2);
+        assert_eq!(count("tiny.mp4"), 1);
+        assert_eq!(count("tiny.webm"), 0);
+    }
+
+    #[test]
+    fn player_reports_every_audio_track() {
+        let player = Player::open(
+            fixture("tiny-2audio.mp4"),
+            PlayerSettings {
+                autoplay: false,
+                volume: 1.0,
+                muted: true,
+                looping: false,
+                track_gains: Vec::new(),
+            },
+        );
+        let mut status = player.status();
+        for _ in 0..250 {
+            if status.loaded || status.error.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            status = player.status();
+        }
+        player.close();
+        assert_eq!(status.error, None);
+        assert_eq!(status.audio_tracks, 2);
     }
 
     #[test]

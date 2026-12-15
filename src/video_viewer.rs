@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::notification::Notification;
+use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::{Disableable, Selectable};
 use gpui_kit::{
     AppContext, Bounds, Context, Div, ParentElement, Pixels, RenderImage, SharedString, Size,
@@ -109,6 +110,9 @@ impl PixoraApp {
                 volume: self.video_volume,
                 muted: self.video_muted,
                 looping: self.video_loop,
+                track_gains: (0..self.track_mix.len())
+                    .map(|track| self.track_gain(track))
+                    .collect(),
             },
         );
         let tick = cx.spawn(async move |this, cx| {
@@ -229,6 +233,32 @@ impl PixoraApp {
         self.video_volume = f64::from(volume.clamp(0.0, 1.0));
         if let Some(video) = &self.video {
             video.player.set_volume(self.video_volume);
+        }
+        cx.notify();
+    }
+
+    fn track_gain(&self, track: usize) -> f64 {
+        self.track_mix.get(track).map_or(
+            1.0,
+            |&(volume, muted)| {
+                if muted { 0.0 } else { f64::from(volume) }
+            },
+        )
+    }
+
+    /// Changes one audio track's volume or mute and tells the player.
+    fn mix_track(
+        &mut self,
+        track: usize,
+        change: impl FnOnce(&mut (f32, bool)),
+        cx: &mut Context<Self>,
+    ) {
+        if self.track_mix.len() <= track {
+            self.track_mix.resize(track + 1, (1.0, false));
+        }
+        change(&mut self.track_mix[track]);
+        if let Some(video) = &self.video {
+            video.player.set_track_volume(track, self.track_gain(track));
         }
         cx.notify();
     }
@@ -421,7 +451,7 @@ impl PixoraApp {
                     Ok(clip) => {
                         this.add_saved(&clip.path, cx);
                         let suffix = if clip.audio_dropped {
-                            " without audio (unsupported audio format)"
+                            " (an audio track in an unsupported format was left out)"
                         } else {
                             ""
                         };
@@ -513,6 +543,31 @@ impl PixoraApp {
             self.volume_slider
                 .update(cx, |slider, cx| slider.set_value(volume, window, cx));
         }
+        let tracks = video.status.audio_tracks;
+        while self.track_sliders.len() < tracks {
+            let track = self.track_sliders.len();
+            let volume = self.track_mix.get(track).map_or(1.0, |mix| mix.0) * 100.0;
+            let slider = cx.new(|_| {
+                SliderState::new()
+                    .min(0.0)
+                    .max(100.0)
+                    .step(1.0)
+                    .default_value(volume)
+            });
+            let subscription = cx.subscribe_in(
+                &slider,
+                window,
+                move |this, _, event: &SliderEvent, window, cx| {
+                    let (SliderEvent::Change(value) | SliderEvent::Release(value)) = event;
+                    let volume = (value.start() / 100.0).clamp(0.0, 1.0);
+                    this.mix_track(track, |mix| mix.0 = volume, cx);
+                    if matches!(event, SliderEvent::Release(_)) {
+                        window.focus(&this.focus, cx);
+                    }
+                },
+            );
+            self.track_sliders.push((slider, subscription));
+        }
     }
 
     pub(super) fn render_seek_row(&self, cx: &mut Context<Self>) -> Div {
@@ -541,6 +596,57 @@ impl PixoraApp {
             .child(time(position))
             .child(slider_track(&self.seek_slider, thumb_at).flex_1().min_w_0())
             .child(time(duration).text_right())
+    }
+
+    /// One mute button and volume slider per audio track.
+    pub(super) fn render_tracks_row(&self, cx: &mut Context<Self>) -> Div {
+        let tracks = self
+            .video
+            .as_ref()
+            .map_or(0, |video| video.status.audio_tracks);
+        let mut row = div()
+            .h(px(44.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(16.0))
+            .px(px(14.0))
+            .bg(rgba(BAR_TINT))
+            .border_t(px(1.0))
+            .border_color(rgb(0x27272a));
+        for (track, (slider, _)) in self.track_sliders.iter().enumerate().take(tracks) {
+            let muted = self.track_mix.get(track).is_some_and(|mix| mix.1);
+            let volume_at = (slider.read(cx).value().start() / 100.0).clamp(0.0, 1.0);
+            row = row.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        Button::new(("track-mute", track))
+                            .icon(if muted {
+                                IconName::VolumeX
+                            } else {
+                                IconName::Volume2
+                            })
+                            .tooltip(if muted { "Unmute track" } else { "Mute track" })
+                            .ghost()
+                            .on_dark(cx)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.mix_track(track, |mix| mix.1 = !mix.1, cx);
+                                window.focus(&this.focus, cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_color(rgb(0xe4e4e7))
+                            .text_size(px(12.0))
+                            .child(format!("Track {}", track + 1)),
+                    )
+                    .child(slider_track(slider, volume_at).w(px(96.0))),
+            );
+        }
+        row
     }
 
     pub(super) fn render_trim_row(&self, cx: &mut Context<Self>) -> Div {
@@ -650,7 +756,7 @@ impl PixoraApp {
             .as_ref()
             .is_some_and(|video| !video.status.paused && !video.status.ended);
         let volume_at = (self.volume_slider.read(cx).value().start() / 100.0).clamp(0.0, 1.0);
-        strip
+        let mut strip = strip
             .child(
                 Button::new("frame-prev")
                     .icon(IconName::StepBack)
@@ -711,7 +817,27 @@ impl PixoraApp {
                         window.focus(&this.focus, cx);
                     })),
             )
-            .child(slider_track(&self.volume_slider, volume_at).w(px(72.0)))
+            .child(slider_track(&self.volume_slider, volume_at).w(px(72.0)));
+        if self
+            .video
+            .as_ref()
+            .is_some_and(|video| video.status.audio_tracks >= 2)
+        {
+            strip = strip.child(
+                Button::new("audio-tracks")
+                    .icon(IconName::AudioLines)
+                    .tooltip("Audio tracks")
+                    .ghost()
+                    .on_dark(cx)
+                    .selected(self.show_tracks)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.show_tracks = !this.show_tracks;
+                        window.focus(&this.focus, cx);
+                        cx.notify();
+                    })),
+            );
+        }
+        strip
             .child(
                 Button::new("loop")
                     .icon(IconName::Repeat)

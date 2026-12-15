@@ -21,7 +21,7 @@ use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::core::GUID;
 
 use crate::video::{
-    AUDIO_STREAM, VIDEO_STREAM, attributes, codec_error, mf_init, mf_url, open_reader, pack, probe,
+    VIDEO_STREAM, attributes, codec_error, mf_init, mf_url, open_reader, pack, probe, streams,
     unpack,
 };
 
@@ -30,7 +30,7 @@ const HNS: f64 = 1e7;
 
 pub struct TrimOutput {
     pub path: PathBuf,
-    /// The audio track used a format that could not be re-encoded, so the clip has none.
+    /// An audio track used a format that could not be re-encoded, so the clip left it out.
     pub audio_dropped: bool,
 }
 
@@ -65,18 +65,8 @@ fn media_type(major: GUID, subtype: GUID) -> Result<IMFMediaType> {
     }
 }
 
-fn is_video(reader: &IMFSourceReader, index: u32) -> bool {
-    // SAFETY: read-only query on the live reader.
-    unsafe {
-        reader
-            .GetCurrentMediaType(index)
-            .and_then(|media| media.GetGUID(&MF_MT_MAJOR_TYPE))
-            .is_ok_and(|major| major == MFMediaType_Video)
-    }
-}
-
 /// Asks the reader for 16-bit PCM at 44.1/48 kHz mono or stereo, which the AAC encoder accepts.
-fn request_pcm(reader: &IMFSourceReader) -> Option<IMFMediaType> {
+fn request_pcm(reader: &IMFSourceReader, stream: u32) -> Option<IMFMediaType> {
     // SAFETY: calls on the live reader and fresh media types.
     unsafe {
         let wanted = media_type(MFMediaType_Audio, MFAudioFormat_PCM).ok()?;
@@ -85,17 +75,13 @@ fn request_pcm(reader: &IMFSourceReader) -> Option<IMFMediaType> {
             .SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, 48_000)
             .is_ok()
             && wanted.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2).is_ok()
-            && reader
-                .SetCurrentMediaType(AUDIO_STREAM, None, &wanted)
-                .is_ok();
+            && reader.SetCurrentMediaType(stream, None, &wanted).is_ok();
         if !exact {
             let loose = media_type(MFMediaType_Audio, MFAudioFormat_PCM).ok()?;
             loose.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16).ok()?;
-            reader
-                .SetCurrentMediaType(AUDIO_STREAM, None, &loose)
-                .ok()?;
+            reader.SetCurrentMediaType(stream, None, &loose).ok()?;
         }
-        let current = reader.GetCurrentMediaType(AUDIO_STREAM).ok()?;
+        let current = reader.GetCurrentMediaType(stream).ok()?;
         let rate = current.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND).ok()?;
         let channels = current.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS).ok()?;
         (matches!(rate, 44_100 | 48_000) && matches!(channels, 1 | 2)).then_some(current)
@@ -157,14 +143,21 @@ fn encode(
             .GetUINT64(&MF_MT_PIXEL_ASPECT_RATIO)
             .unwrap_or(pack(1, 1));
 
-        let mut audio_in = None;
+        let video_index = streams(&reader, MFMediaType_Video)
+            .first()
+            .copied()
+            .ok_or_else(|| anyhow!("No video track"))?;
+        let mut audio_in: Vec<(u32, IMFMediaType)> = Vec::new();
         let mut audio_dropped = false;
-        if !remove_audio && reader.GetNativeMediaType(AUDIO_STREAM, 0).is_ok() {
-            reader.SetStreamSelection(AUDIO_STREAM, true)?;
-            audio_in = request_pcm(&reader);
-            if audio_in.is_none() {
-                reader.SetStreamSelection(AUDIO_STREAM, false)?;
-                audio_dropped = true;
+        if !remove_audio {
+            for stream in streams(&reader, MFMediaType_Audio) {
+                reader.SetStreamSelection(stream, true)?;
+                if let Some(media) = request_pcm(&reader, stream) {
+                    audio_in.push((stream, media));
+                } else {
+                    reader.SetStreamSelection(stream, false)?;
+                    audio_dropped = true;
+                }
             }
         }
 
@@ -186,30 +179,42 @@ fn encode(
         let video_stream = writer.AddStream(&video_out)?;
         writer.SetInputMediaType(video_stream, &video_in, None::<&IMFAttributes>)?;
 
-        let mut audio_stream = None;
-        if let Some(audio_in) = &audio_in {
+        // One entry per elementary stream: where the reader delivers it and where the writer takes it.
+        struct Track {
+            reader: u32,
+            writer: u32,
+            done: bool,
+        }
+        let mut tracks = vec![Track {
+            reader: video_index,
+            writer: video_stream,
+            done: false,
+        }];
+        for (stream, media) in &audio_in {
             let audio_out = media_type(MFMediaType_Audio, MFAudioFormat_AAC)?;
             audio_out.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
             audio_out.SetUINT32(
                 &MF_MT_AUDIO_SAMPLES_PER_SECOND,
-                audio_in.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)?,
+                media.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)?,
             )?;
             audio_out.SetUINT32(
                 &MF_MT_AUDIO_NUM_CHANNELS,
-                audio_in.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)?,
+                media.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)?,
             )?;
             audio_out.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24_000)?;
-            let stream = writer.AddStream(&audio_out)?;
-            writer.SetInputMediaType(stream, audio_in, None::<&IMFAttributes>)?;
-            audio_stream = Some(stream);
+            let writer_stream = writer.AddStream(&audio_out)?;
+            writer.SetInputMediaType(writer_stream, media, None::<&IMFAttributes>)?;
+            tracks.push(Track {
+                reader: *stream,
+                writer: writer_stream,
+                done: false,
+            });
         }
         writer.BeginWriting()?;
 
         reader.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(start_hns))?;
 
-        let (mut video_index, mut audio_index) = (None, None);
-        let (mut video_done, mut audio_done) = (false, audio_stream.is_none());
-        while !(video_done && audio_done) {
+        while tracks.iter().any(|t| !t.done) {
             let (mut index, mut flags, mut stamp) = (0u32, 0u32, 0i64);
             let mut sample = None;
             reader.ReadSample(
@@ -220,25 +225,10 @@ fn encode(
                 Some(&mut stamp),
                 Some(&mut sample),
             )?;
-            let video = if Some(index) == video_index {
-                true
-            } else if Some(index) == audio_index {
-                false
-            } else if is_video(&reader, index) {
-                video_index = Some(index);
-                true
-            } else {
-                audio_index = Some(index);
-                false
-            };
-            let (done, out) = if video {
-                (&mut video_done, Some(video_stream))
-            } else {
-                (&mut audio_done, audio_stream)
-            };
-            let Some(out) = out.filter(|_| !*done) else {
+            let Some(track) = tracks.iter_mut().find(|t| t.reader == index && !t.done) else {
                 continue;
             };
+            let out = track.writer;
 
             if flags & MF_SOURCE_READERF_STREAMTICK.0 as u32 != 0 && stamp >= start_hns {
                 let _ = writer.SendStreamTick(out, stamp - start_hns);
@@ -247,7 +237,7 @@ fn encode(
                 && stamp >= start_hns
             {
                 if stamp >= end_hns {
-                    *done = true;
+                    track.done = true;
                 } else {
                     sample.SetSampleTime(stamp - start_hns)?;
                     writer.WriteSample(out, &sample)?;
@@ -258,11 +248,7 @@ fn encode(
                 }
             }
             if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
-                *done = true;
-            }
-            if *done {
-                // Stop decoding a finished stream so the other one is not starved by it.
-                let _ = reader.SetStreamSelection(index, false);
+                track.done = true;
             }
         }
         writer.Finalize()?;
@@ -305,6 +291,33 @@ mod tests {
         let out = scratch("no-audio.mp4");
         export(&source(), &out, 0.2, 0.7, true, &AtomicU32::new(0)).unwrap();
         assert_eq!(probe(&out).unwrap().audio_codec, None);
+        fs::remove_file(out).unwrap();
+    }
+
+    /// Streams that finish at different times used to make the reader fail near the end when one
+    /// of them was deselected early, about half the time with two audio tracks.
+    #[test]
+    fn exports_to_the_end_with_two_tracks() {
+        let two = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny-2audio.mp4");
+        for attempt in 0..10 {
+            let out = scratch(&format!("to-the-end-{attempt}.mp4"));
+            export(&two, &out, 0.0, 1.0, false, &AtomicU32::new(0)).unwrap();
+            fs::remove_file(out).unwrap();
+        }
+    }
+
+    #[test]
+    fn keeps_every_audio_track() {
+        let two = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny-2audio.mp4");
+        let out = scratch("two-tracks.mp4");
+        let result = export(&two, &out, 0.2, 0.7, false, &AtomicU32::new(0)).unwrap();
+        assert!(!result.audio_dropped);
+        {
+            let _mf = mf_init().unwrap();
+            let reader = open_reader(&out, None).unwrap();
+            assert_eq!(streams(&reader, MFMediaType_Audio).len(), 2);
+        }
+        assert_eq!(probe(&out).unwrap().audio_codec, Some("AAC"));
         fs::remove_file(out).unwrap();
     }
 
