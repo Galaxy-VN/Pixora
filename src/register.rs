@@ -66,6 +66,18 @@ pub fn register(system: bool) -> Result<()> {
     Ok(())
 }
 
+/// True when this exact exe is the per-user "Pixora Image" handler, so an update re-registers
+/// only a copy the user already associated, never another copy's registration.
+pub fn registered_here() -> bool {
+    let Ok(executable) = std::env::current_exe() else {
+        return false;
+    };
+    root(false)
+        .open_subkey("Software\\Classes\\Pixora.Image\\shell\\open\\command")
+        .and_then(|key| key.get_value::<String, _>(""))
+        .is_ok_and(|command| command == format!("\"{}\" \"%1\"", executable.to_string_lossy()))
+}
+
 pub fn unregister(system: bool) -> Result<()> {
     let hive = root(system);
     ignore_not_found(hive.delete_subkey_all("Software\\Classes\\Pixora.Image"))?;

@@ -5401,6 +5401,7 @@ dependencies = [
  "rgb",
  "serde",
  "serde_json",
+ "sha2 0.11.2",
  "webp",
  "windows 0.62.2",
  "windows-core 0.62.2",

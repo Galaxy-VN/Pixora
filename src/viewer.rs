@@ -127,6 +127,17 @@ impl PixoraApp {
             let focus = self.focus.clone();
             let view = cx.entity();
             let menu_path = path.clone();
+            if let Some(button) = self.update_button(cx) {
+                toolbar = toolbar.child(button);
+            }
+            toolbar = toolbar.child(
+                Button::new("viewer-settings")
+                    .icon(IconName::Settings)
+                    .tooltip("Settings")
+                    .ghost()
+                    .on_dark(cx)
+                    .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
+            );
             toolbar = toolbar.child(
                 Button::new("viewer-more")
                     .icon(IconName::Ellipsis)

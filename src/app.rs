@@ -4,16 +4,19 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use gpui_kit::assets::IconName;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::slider::{SliderEvent, SliderScale, SliderState};
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{WindowExt, notification::Notification};
 use gpui_kit::{
-    App, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    ParentElement, Pixels, Point, PromptLevel, Render, RenderImage, RetainAllImageCache,
-    SharedString, Size, Styled, Subscription, Task, Window, div, point, px, rgb, size,
+    App, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight, InteractiveElement,
+    IntoElement, ParentElement, Pixels, Point, PromptLevel, Render, RenderImage,
+    RetainAllImageCache, SharedString, Size, StatefulInteractiveElement, Styled, Subscription,
+    Task, Window, div, point, px, rgb, size,
 };
 
 use crate::catalog::{MetaFilter, PhotoMeta, fingerprint, group_duplicates, read_meta};
@@ -23,7 +26,9 @@ use crate::gallery::ThumbSize;
 use crate::info::{PhotoInfo, read_info};
 use crate::marks::{Flag, Mark, Marks, store_path};
 use crate::scan::{SortKey, is_image, is_video, recycle_file, scan_folder, sort_images};
+use crate::settings::{self, Channel, Settings};
 use crate::thumbs::{Frames, decode_thumbnail, read_dimensions};
+use crate::update::Status;
 use crate::video_viewer::{TrimRange, VideoState};
 use crate::{MoveToRecycleBin, Refresh};
 
@@ -247,6 +252,9 @@ pub struct PixoraApp {
     pub(super) duplicate_group: HashMap<PathBuf, usize>,
     pub(super) duplicate_progress: Option<(usize, usize)>,
     duplicate_task: Option<Task<()>>,
+    pub(super) settings: Settings,
+    pub(super) update: Option<Status>,
+    update_task: Option<Task<()>>,
 }
 
 impl PixoraApp {
@@ -415,6 +423,9 @@ impl PixoraApp {
             _trim_subscription: trim_subscription,
             trim: None,
             trim_task: None,
+            settings: settings::load(),
+            update: None,
+            update_task: None,
         };
 
         if let Some(path) = start {
@@ -437,6 +448,7 @@ impl PixoraApp {
         }
 
         window.focus(&app.focus, cx);
+        app.start_update_check(true, cx);
         app
     }
 
@@ -615,6 +627,225 @@ impl PixoraApp {
 
     pub(super) fn notify(&mut self, note: Notification) {
         self.pending_notifications.push(note);
+    }
+
+    /// Looks for a newer release on a background thread; `startup` also cleans up after a
+    /// previous update and honours the 6 h throttle.
+    fn start_update_check(&mut self, startup: bool, cx: &mut Context<Self>) {
+        if self.update_task.is_some() {
+            return;
+        }
+        let settings = self.settings;
+        self.update_task = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    if startup {
+                        crate::update::clean_up();
+                    }
+                    crate::update::run(settings, startup)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.update_task = None;
+                match result {
+                    Ok(Some(status)) => this.update = Some(status),
+                    Ok(None) => {}
+                    // A failed background check stays silent; the next start tries again.
+                    Err(error) => eprintln!("update: {error:#}"),
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    fn save_settings(&mut self) {
+        if let Err(error) = self.settings.save() {
+            self.notify(Notification::error(format!(
+                "Could not save settings: {}",
+                short_error(&error.to_string())
+            )));
+        }
+    }
+
+    fn set_auto_update(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.settings.auto_update = on;
+        self.save_settings();
+        if on {
+            self.start_update_check(false, cx);
+        } else if matches!(self.update, Some(Status::Available(_))) {
+            // `Ready` stays: that swap already happened.
+            self.update = None;
+        }
+        cx.notify();
+    }
+
+    fn set_update_channel(&mut self, channel: Channel, cx: &mut Context<Self>) {
+        if self.settings.update_channel == channel {
+            return;
+        }
+        self.settings.update_channel = channel;
+        self.save_settings();
+        if matches!(self.update, Some(Status::Available(_))) {
+            self.update = None;
+        }
+        if self.settings.auto_update {
+            self.start_update_check(false, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        const AUTO_HINT: &str = "Downloads in the background, installs when you close Pixora.";
+        const CHANNEL_HINT: &str = "Pre-release also installs alpha, beta and rc builds.";
+        let view = cx.entity();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let settings = view.read(cx).settings;
+            let toggle = view.clone();
+            let text = rgb(0xe4e4e7);
+            let muted = rgb(0xa1a1aa);
+            let enabled = settings.auto_update;
+            // Explicit colours: the theme's own are for a light, opaque window.
+            let segment = |id: &'static str, label: &'static str, channel: Channel| {
+                let selected = settings.update_channel == channel;
+                let pick = view.clone();
+                div()
+                    .id(id)
+                    .px(px(12.0))
+                    .py(px(4.0))
+                    .rounded(px(6.0))
+                    .text_sm()
+                    .cursor_pointer()
+                    .text_color(if selected { text } else { muted })
+                    .bg(if selected {
+                        rgb(0x3f3f46)
+                    } else {
+                        rgb(0x27272a)
+                    })
+                    .child(label)
+                    .on_click(move |_, window, cx| {
+                        if enabled {
+                            pick.update(cx, |this, cx| this.set_update_channel(channel, cx));
+                            window.refresh();
+                        }
+                    })
+            };
+            // A setting row: label with a small subtitle on the left, the control on the right.
+            let row = |label: &'static str, hint: &'static str, control: gpui_kit::AnyElement| {
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(16.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(label))
+                            .child(div().text_xs().text_color(muted).child(hint)),
+                    )
+                    .child(control)
+            };
+            let divider = || div().h(px(1.0)).bg(rgb(0x2f2f35));
+            let body = div()
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .child(row(
+                    "Update automatically",
+                    AUTO_HINT,
+                    Switch::new("auto-update")
+                        .accessibility_label("Update automatically")
+                        .checked(settings.auto_update)
+                        .color(rgb(0x60a5fa))
+                        .on_click(move |on, window, cx| {
+                            toggle.update(cx, |this, cx| this.set_auto_update(*on, cx));
+                            window.refresh();
+                        })
+                        .into_any_element(),
+                ))
+                .child(divider())
+                .child(row(
+                    "Update channel",
+                    CHANNEL_HINT,
+                    div()
+                        .flex()
+                        .p(px(2.0))
+                        .gap(px(2.0))
+                        .rounded(px(8.0))
+                        .bg(rgb(0x27272a))
+                        .opacity(if enabled { 1.0 } else { 0.5 })
+                        .child(segment("channel-stable", "Stable", Channel::Stable))
+                        .child(segment("channel-pre", "Pre-release", Channel::PreRelease))
+                        .into_any_element(),
+                ))
+                .child(divider())
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(format!("Pixora {}", env!("CARGO_PKG_VERSION"))),
+                );
+            let done = Button::new("settings-done")
+                .label("Done")
+                .ghost()
+                .on_dark(cx)
+                .on_click(|_, window, cx| window.close_dialog(cx));
+            dialog
+                .title("Settings")
+                .w(px(480.0))
+                // The theme background is transparent (Acrylic window); paint the toast's card.
+                .bg(rgb(0x1c1c1f))
+                .border_color(rgb(0x3f3f46))
+                .text_color(text)
+                .close_button(false)
+                .child(body)
+                .footer(done)
+        });
+    }
+
+    /// "Restart to update" once a newer exe is in place; a link to the release page when this
+    /// copy cannot replace itself.
+    pub(super) fn update_button(&self, cx: &mut Context<Self>) -> Option<Button> {
+        Some(match self.update.as_ref()? {
+            Status::Ready(_) => Button::new("update")
+                .icon(IconName::RefreshCw)
+                .label("Restart to update")
+                .primary()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    // Reopen what is on screen: the photo in the viewer, else the folder.
+                    let target = if matches!(this.screen, Screen::Viewer) {
+                        this.current_path()
+                    } else {
+                        this.folder.clone()
+                    };
+                    let args: Vec<String> = target
+                        .iter()
+                        .map(|path| path.to_string_lossy().into_owned())
+                        .collect();
+                    match crate::update::restart(&args) {
+                        Ok(()) => cx.quit(),
+                        Err(error) => {
+                            this.notify(Notification::error(format!(
+                                "Could not restart: {}",
+                                short_error(&error.to_string())
+                            )));
+                            cx.notify();
+                        }
+                    }
+                })),
+            Status::Available(release) => {
+                let page = release.page.clone();
+                Button::new("update")
+                    .icon(IconName::ExternalLink)
+                    .label(format!("Pixora {} available", release.version))
+                    .ghost()
+                    .on_dark(cx)
+                    .on_click(move |_, _, cx| cx.open_url(&page))
+            }
+        })
     }
 
     fn clear_thumbs(&mut self) {

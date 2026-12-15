@@ -13,9 +13,11 @@ mod raw;
 #[cfg(windows)]
 mod register;
 mod scan;
+mod settings;
 mod shell_queue;
 mod thumbs;
 mod trim;
+mod update;
 mod video;
 mod video_viewer;
 mod viewer;

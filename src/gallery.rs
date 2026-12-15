@@ -450,6 +450,17 @@ impl PixoraApp {
 
         let thumb_size = self.thumb_size;
         let folder_text = self.folder.as_deref().map(display_path);
+        if let Some(button) = self.update_button(cx) {
+            toolbar = toolbar.child(button);
+        }
+        toolbar = toolbar.child(
+            Button::new("gallery-settings")
+                .icon(IconName::Settings)
+                .tooltip("Settings")
+                .ghost()
+                .on_dark(cx)
+                .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
+        );
         toolbar = toolbar.child(
             Button::new("gallery-more")
                 .icon(IconName::Ellipsis)

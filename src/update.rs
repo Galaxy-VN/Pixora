@@ -1,0 +1,596 @@
+//! Self-update from GitHub Releases: download the portable exe, check it against GitHub's
+//! SHA-256, and swap it in place. Windows lets a running exe be renamed, so the next start
+//! already runs the new version.
+
+use std::cmp::Ordering;
+use std::fs::{self, OpenOptions};
+use std::io;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+use anyhow::{Result, anyhow};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use winreg::RegKey;
+use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
+
+use crate::settings::{Channel, Settings};
+
+const API: &str = "https://api.github.com/repos/Galaxy-VN/Pixora/releases";
+const CHECK_EVERY: Duration = Duration::from_secs(6 * 3600);
+const LOCK_STALE: Duration = Duration::from_secs(15 * 60);
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// Inno Setup's per-user uninstall entry; the AppId comes from `installer/pixora.iss`.
+const UNINSTALL_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{178B20EC-428A-4DCD-8569-5FFDA5BCF364}_is1";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Stage {
+    Alpha,
+    Beta,
+    Rc,
+}
+
+/// `X.Y.Z` or `X.Y.Z-(alpha|beta|rc).N`, ordered as SemVer 2.0.0 defines.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Version {
+    core: (u64, u64, u64),
+    pre: Option<(Stage, u64)>,
+}
+
+fn number(text: &str) -> Option<u64> {
+    if text.bytes().all(|byte| byte.is_ascii_digit()) {
+        text.parse().ok()
+    } else {
+        None
+    }
+}
+
+impl Version {
+    pub fn parse(text: &str) -> Option<Self> {
+        let text = text.trim();
+        let text = text.strip_prefix('v').unwrap_or(text);
+        let (core, pre) = match text.split_once('-') {
+            Some((core, pre)) => (core, Some(pre)),
+            None => (text, None),
+        };
+        let mut parts = core.split('.').map(number);
+        let core = (parts.next()??, parts.next()??, parts.next()??);
+        if parts.next().is_some() {
+            return None;
+        }
+        let pre = match pre {
+            None => None,
+            Some(pre) => {
+                let (stage, n) = pre.split_once('.')?;
+                let stage = match stage {
+                    "alpha" => Stage::Alpha,
+                    "beta" => Stage::Beta,
+                    "rc" => Stage::Rc,
+                    _ => return None,
+                };
+                Some((stage, number(n)?))
+            }
+        };
+        Some(Self { core, pre })
+    }
+
+    pub fn is_pre(&self) -> bool {
+        self.pre.is_some()
+    }
+
+    pub fn current() -> Self {
+        Self::parse(env!("CARGO_PKG_VERSION")).expect("Cargo.toml version is SemVer")
+    }
+}
+
+impl Ord for Version {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.core
+            .cmp(&other.core)
+            .then_with(|| match (&self.pre, &other.pre) {
+                (None, None) => Ordering::Equal,
+                (None, Some(_)) => Ordering::Greater,
+                (Some(_), None) => Ordering::Less,
+                (Some(a), Some(b)) => a.cmp(b),
+            })
+    }
+}
+
+impl PartialOrd for Version {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Release {
+    /// Tag without the leading `v`.
+    pub version: String,
+    /// The release's web page.
+    pub page: String,
+    url: String,
+    size: u64,
+    sha256: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Status {
+    /// A newer exe is already in place; the next start runs it.
+    Ready(String),
+    /// This copy cannot replace itself (for example an all-users install).
+    Available(Release),
+}
+
+fn release(item: &Value, current: &Version, channel: Channel) -> Option<(Version, Release)> {
+    if item["draft"].as_bool() == Some(true) {
+        return None;
+    }
+    let tag = item["tag_name"].as_str()?;
+    let version = Version::parse(tag)?;
+    if version <= *current || (channel == Channel::Stable && version.is_pre()) {
+        return None;
+    }
+    let name = tag.strip_prefix('v').unwrap_or(tag);
+    let asset_name = format!("Pixora-{name}-portable-x64.exe");
+    let asset = item["assets"]
+        .as_array()?
+        .iter()
+        .find(|asset| asset["name"].as_str() == Some(&asset_name))?;
+    // Nothing installs without a digest to check it against.
+    let sha256 = asset["digest"]
+        .as_str()?
+        .strip_prefix("sha256:")?
+        .to_ascii_lowercase();
+    Some((
+        version,
+        Release {
+            version: name.to_string(),
+            page: item["html_url"].as_str()?.to_string(),
+            url: asset["browser_download_url"].as_str()?.to_string(),
+            size: asset["size"].as_u64()?,
+            sha256,
+        },
+    ))
+}
+
+/// `/releases/latest` answers one object, `/releases` an array; both work here.
+fn pick(json: &str, current: &Version, channel: Channel) -> Option<Release> {
+    let value: Value = serde_json::from_str(json).ok()?;
+    let items = match &value {
+        Value::Array(items) => items.as_slice(),
+        single => std::slice::from_ref(single),
+    };
+    items
+        .iter()
+        .filter_map(|item| release(item, current, channel))
+        .max_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, release)| release)
+}
+
+/// Downloads `url`: to `out` when given (stdout is then empty), otherwise returns the body.
+fn fetch(url: &str, out: Option<&Path>) -> Result<Vec<u8>> {
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+    // shortcut: System32 curl.exe ignores the Windows proxy setting; move to WinHTTP if users behind a proxy report failed updates.
+    let mut curl = Command::new(PathBuf::from(root).join("System32").join("curl.exe"));
+    curl.args(["-fsSL", "--max-time", "900", "-H", "User-Agent: Pixora"]);
+    match out {
+        Some(out) => curl.arg("-o").arg(out),
+        None => curl.args(["-H", "Accept: application/vnd.github+json"]),
+    };
+    let output = curl.arg(url).creation_flags(CREATE_NO_WINDOW).output()?;
+    if !output.status.success() {
+        return Err(anyhow!(
+            "curl exit {}: {}",
+            output.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(output.stdout)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn updates_dir() -> PathBuf {
+    crate::marks::store_path().with_file_name("updates")
+}
+
+/// `exe` with `suffix` appended to the full file name (`pixora.exe` -> `pixora.exe.new`).
+fn with_suffix(exe: &Path, suffix: &str) -> PathBuf {
+    let mut name = exe.file_name().unwrap_or_default().to_os_string();
+    name.push(suffix);
+    exe.with_file_name(name)
+}
+
+fn age(path: &Path) -> Option<Duration> {
+    fs::metadata(path).ok()?.modified().ok()?.elapsed().ok()
+}
+
+/// Puts the verified `new` in place of `exe`, keeping the old one as `<exe>.old`.
+fn swap_in(new: &Path, exe: &Path) -> io::Result<()> {
+    let old = with_suffix(exe, ".old");
+    // An older Pixora can still be running from `.old`; it cannot be deleted, so step aside.
+    if fs::remove_file(&old).is_err() && old.exists() {
+        let spare = (1..100)
+            .map(|n| with_suffix(exe, &format!(".old{n}")))
+            .find(|path| !path.exists())
+            .ok_or_else(|| io::Error::other("no free .old name"))?;
+        fs::rename(&old, spare)?;
+    }
+    fs::rename(exe, &old)?;
+    if let Err(error) = fs::rename(new, exe) {
+        let _ = fs::rename(&old, exe);
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// The version in `updates/ready` when it is newer than this build.
+fn ready_version() -> Option<String> {
+    let text = fs::read_to_string(updates_dir().join("ready")).ok()?;
+    let text = text.trim();
+    (Version::parse(text)? > Version::current()).then(|| text.to_string())
+}
+
+/// Startup housekeeping, run on a background thread.
+pub fn clean_up() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(dir) = exe.parent() else {
+        return;
+    };
+    let prefix = format!(
+        "{}.old",
+        exe.file_name().unwrap_or_default().to_string_lossy()
+    );
+    let mut updated = false;
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let leftover = name
+            .strip_prefix(&prefix)
+            .is_some_and(|rest| rest.bytes().all(|byte| byte.is_ascii_digit()));
+        if leftover {
+            updated = true;
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+
+    let updates = updates_dir();
+    if !age(&updates.join("lock")).is_some_and(|age| age < LOCK_STALE) {
+        let _ = fs::remove_file(with_suffix(&exe, ".new"));
+    }
+    let ready = updates.join("ready");
+    let stale = fs::read_to_string(&ready)
+        .ok()
+        .and_then(|text| Version::parse(&text))
+        .is_some_and(|version| version <= Version::current());
+    if stale {
+        let _ = fs::remove_file(ready);
+    }
+
+    if updated {
+        if let Err(error) = fix_display_version(&exe) {
+            eprintln!("update: could not refresh the installed version: {error}");
+        }
+        if crate::register::registered_here()
+            && let Err(error) = crate::register::register(false)
+        {
+            eprintln!("update: could not refresh file associations: {error:#}");
+        }
+    }
+}
+
+/// Settings > Apps shows the installer's `DisplayVersion`; keep it current after an update.
+fn fix_display_version(exe: &Path) -> io::Result<()> {
+    let key = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey_with_flags(UNINSTALL_KEY, KEY_READ | KEY_WRITE)?;
+    let location: String = key.get_value("InstallLocation")?;
+    let folder = exe.parent().unwrap_or(exe).to_string_lossy();
+    if location
+        .trim_end_matches('\\')
+        .eq_ignore_ascii_case(&folder)
+    {
+        key.set_value("DisplayVersion", &env!("CARGO_PKG_VERSION"))?;
+    }
+    Ok(())
+}
+
+/// Removes the download lock when the holder finishes or fails.
+struct Lock(PathBuf);
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// `None` when another process holds a fresh lock; a stale one is taken over.
+fn lock(path: &Path) -> io::Result<Option<Lock>> {
+    for _ in 0..2 {
+        match OpenOptions::new().write(true).create_new(true).open(path) {
+            Ok(_) => return Ok(Some(Lock(path.to_path_buf()))),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                if age(path).is_some_and(|age| age < LOCK_STALE) {
+                    return Ok(None);
+                }
+                let _ = fs::remove_file(path);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(None)
+}
+
+fn download(release: &Release, new: &Path) -> Result<()> {
+    fetch(&release.url, Some(new))?;
+    let bytes = fs::read(new)?;
+    if bytes.len() as u64 != release.size || sha256_hex(&bytes) != release.sha256 {
+        return Err(anyhow!("download does not match GitHub's SHA-256"));
+    }
+    Ok(())
+}
+
+/// Checks for a newer release and installs it. Runs on a background thread.
+pub fn run(settings: Settings, throttle: bool) -> Result<Option<Status>> {
+    // Another process may have installed it already, which holds even with updates off.
+    if let Some(version) = ready_version() {
+        return Ok(Some(Status::Ready(version)));
+    }
+    if !settings.auto_update {
+        return Ok(None);
+    }
+    let dir = updates_dir();
+    let stamp = dir.join("last-check");
+    // Every photo opened from Explorer is a new process; the API allows 60 requests an hour.
+    if throttle && age(&stamp).is_some_and(|age| age < CHECK_EVERY) {
+        return Ok(None);
+    }
+    fs::create_dir_all(&dir)?;
+    fs::write(&stamp, b"")?;
+
+    let url = match settings.update_channel {
+        Channel::Stable => format!("{API}/latest"),
+        Channel::PreRelease => format!("{API}?per_page=20"),
+    };
+    let json = String::from_utf8(fetch(&url, None)?)?;
+    let Some(release) = pick(&json, &Version::current(), settings.update_channel) else {
+        return Ok(None);
+    };
+
+    let exe = std::env::current_exe()?;
+    let probe = exe.with_file_name(".pixora-update-probe");
+    if OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&probe)
+        .is_err()
+    {
+        return Ok(Some(Status::Available(release)));
+    }
+    let _ = fs::remove_file(&probe);
+
+    let Some(_lock) = lock(&dir.join("lock"))? else {
+        return Ok(None);
+    };
+    let new = with_suffix(&exe, ".new");
+    let installed = download(&release, &new).and_then(|()| Ok(swap_in(&new, &exe)?));
+    if installed.is_err() {
+        let _ = fs::remove_file(&new);
+    }
+    installed?;
+    let _ = fs::write(dir.join("ready"), &release.version);
+    Ok(Some(Status::Ready(release.version)))
+}
+
+/// Starts the exe at its own path, which now holds the new version.
+pub fn restart(args: &[String]) -> io::Result<()> {
+    Command::new(std::env::current_exe()?)
+        .args(args)
+        .spawn()
+        .map(drop)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "pixora-update-{label}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&path).expect("create test directory");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn version(text: &str) -> Version {
+        Version::parse(text).expect("valid version")
+    }
+
+    fn digest() -> String {
+        format!("sha256:{}", "A".repeat(64))
+    }
+
+    fn item(tag: &str, digest: Option<String>, asset: bool) -> Value {
+        let name = format!("Pixora-{}-portable-x64.exe", tag.trim_start_matches('v'));
+        let mut assets = Vec::new();
+        if asset {
+            let mut entry = json!({
+                "name": name,
+                "size": 10,
+                "browser_download_url": format!("https://example.test/{name}"),
+            });
+            if let Some(digest) = digest {
+                entry["digest"] = json!(digest);
+            }
+            assets.push(entry);
+        }
+        json!({
+            "tag_name": tag,
+            "html_url": format!("https://example.test/{tag}"),
+            "draft": false,
+            "assets": assets,
+        })
+    }
+
+    fn picked(items: Vec<Value>, current: &str, channel: Channel) -> Option<String> {
+        pick(&Value::Array(items).to_string(), &version(current), channel)
+            .map(|release| release.version)
+    }
+
+    #[test]
+    fn versions_order_as_semver() {
+        let order = [
+            "0.9.0-alpha.1",
+            "0.9.0-alpha.2",
+            "0.9.0-beta.1",
+            "0.9.0-rc.1",
+            "0.9.0",
+            "0.10.0",
+        ];
+        for pair in order.windows(2) {
+            assert!(
+                version(pair[0]) < version(pair[1]),
+                "{} < {}",
+                pair[0],
+                pair[1]
+            );
+        }
+        assert_eq!(version("v0.8.0"), version("0.8.0"));
+    }
+
+    #[test]
+    fn only_exact_semver_forms_parse() {
+        for bad in [
+            "v0.8.0-pre.1",
+            "0.8",
+            "0.8.0-beta",
+            "0.8.0+x",
+            "0.8.0.1",
+            "+1.2.3",
+            "",
+        ] {
+            assert!(Version::parse(bad).is_none(), "{bad:?} must not parse");
+        }
+    }
+
+    #[test]
+    fn channel_decides_whether_prereleases_count() {
+        let items = || {
+            vec![
+                item("v0.9.0-beta.1", Some(digest()), true),
+                item("v0.8.1", Some(digest()), true),
+            ]
+        };
+        assert_eq!(
+            picked(items(), "0.8.0", Channel::Stable).as_deref(),
+            Some("0.8.1")
+        );
+        assert_eq!(
+            picked(items(), "0.8.0", Channel::PreRelease).as_deref(),
+            Some("0.9.0-beta.1")
+        );
+        let final_wins = vec![
+            item("v0.9.0-rc.1", Some(digest()), true),
+            item("v0.9.0", Some(digest()), true),
+        ];
+        assert_eq!(
+            picked(final_wins, "0.8.0", Channel::PreRelease).as_deref(),
+            Some("0.9.0")
+        );
+    }
+
+    #[test]
+    fn unverifiable_old_and_draft_releases_are_skipped() {
+        let mut draft = item("v0.9.0", Some(digest()), true);
+        draft["draft"] = json!(true);
+        let items = vec![
+            item("v0.9.1", None, true),
+            item("v0.9.2", Some(digest()), false),
+            item("v0.8.0", Some(digest()), true),
+            item("v0.7.0", Some(digest()), true),
+            draft,
+        ];
+        assert_eq!(picked(items, "0.8.0", Channel::PreRelease), None);
+    }
+
+    #[test]
+    fn latest_object_and_release_fields() {
+        let json = item("v0.9.0", Some(digest()), true).to_string();
+        let release = pick(&json, &version("0.8.0"), Channel::Stable).expect("newer release");
+        assert_eq!(release.version, "0.9.0");
+        assert_eq!(release.page, "https://example.test/v0.9.0");
+        assert_eq!(
+            release.url,
+            "https://example.test/Pixora-0.9.0-portable-x64.exe"
+        );
+        assert_eq!(release.size, 10);
+        assert_eq!(release.sha256, "a".repeat(64));
+    }
+
+    #[test]
+    fn sha256_matches_known_vector() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn swap_keeps_old_exe_beside_new_one() {
+        let temp = TempDir::new("swap");
+        let exe = temp.0.join("pixora.exe");
+        let new = with_suffix(&exe, ".new");
+        fs::write(&exe, b"old").expect("write exe");
+        fs::write(&new, b"new").expect("write new");
+
+        swap_in(&new, &exe).expect("swap");
+        assert_eq!(fs::read(&exe).expect("read exe"), b"new");
+        assert_eq!(
+            fs::read(with_suffix(&exe, ".old")).expect("read old"),
+            b"old"
+        );
+        assert!(!new.exists());
+
+        // A second update replaces the previous `.old`.
+        fs::write(&new, b"newer").expect("write newer");
+        swap_in(&new, &exe).expect("second swap");
+        assert_eq!(fs::read(&exe).expect("read exe"), b"newer");
+        assert_eq!(
+            fs::read(with_suffix(&exe, ".old")).expect("read old"),
+            b"new"
+        );
+    }
+
+    #[test]
+    fn failed_swap_restores_the_exe() {
+        let temp = TempDir::new("restore");
+        let exe = temp.0.join("pixora.exe");
+        fs::write(&exe, b"old").expect("write exe");
+
+        assert!(swap_in(&with_suffix(&exe, ".new"), &exe).is_err());
+        assert_eq!(fs::read(&exe).expect("read exe"), b"old");
+    }
+}
