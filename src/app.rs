@@ -1,9 +1,13 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
+use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::progress::Progress;
 use gpui_kit::component::slider::{SliderEvent, SliderScale, SliderState};
 use gpui_kit::component::{WindowExt, notification::Notification};
 use gpui_kit::{
@@ -43,22 +47,22 @@ impl Job {
     fn start_text(self, paths: &[PathBuf]) -> String {
         let name = file_name(&paths[0]);
         match (self, paths.len()) {
-            (Self::Convert(target, _), 1) => {
-                format!("Converting \"{name}\" to {}…", target.label())
-            }
+            (Self::Convert(target, _), 1) => format!("Converting \"{name}\" to {}", target.label()),
             (Self::Convert(target, _), n) => {
-                format!("Converting {n} photos to {}…", target.label())
+                format!("Converting {n} photos to {}", target.label())
             }
-            (Self::StripMetadata, 1) => format!("Removing metadata from \"{name}\"…"),
-            (Self::StripMetadata, n) => format!("Removing metadata from {n} photos…"),
+            (Self::StripMetadata, 1) => format!("Removing metadata from \"{name}\""),
+            (Self::StripMetadata, n) => format!("Removing metadata from {n} photos"),
         }
     }
 
-    fn failure_text(self, name: &str, error: &str) -> String {
-        match self {
-            Self::Convert(..) => format!("Could not convert \"{name}\": {error}"),
-            Self::StripMetadata => format!("Could not remove metadata from \"{name}\": {error}"),
-        }
+    /// What went wrong for one file: a headline and the reason.
+    fn failure(self, name: &str, error: &str) -> (String, String) {
+        let headline = match self {
+            Self::Convert(..) => format!("Could not convert \"{name}\""),
+            Self::StripMetadata => format!("Could not remove metadata from \"{name}\""),
+        };
+        (headline, short_error(error))
     }
 }
 
@@ -67,6 +71,64 @@ pub(super) fn file_name(path: &Path) -> String {
         .unwrap_or_default()
         .to_string_lossy()
         .into_owned()
+}
+
+/// The error chain `anyhow` prints with `{:#}`, without the repeats its layers often add, and
+/// cut to a length a toast can show.
+pub(super) fn short_error(error: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in error.split(": ") {
+        if !parts.contains(&part) {
+            parts.push(part);
+        }
+    }
+    let text = parts.join(": ");
+    match text.char_indices().nth(140) {
+        Some((end, _)) => format!("{}…", text[..end].trim_end()),
+        None => text,
+    }
+}
+
+/// Toasts are opaque dark cards matching the viewer chrome. The stock popover follows the system
+/// theme, which is a bright white card over the dark gallery.
+fn toast_style(note: Notification) -> Notification {
+    note.bg(rgb(0x1c1c1f))
+        .border_color(rgb(0x3f3f46))
+        .text_color(rgb(0xe4e4e7))
+}
+
+/// A toast that stays up while work runs: `fraction` fills the bar, `None` shows a moving one.
+pub(super) fn progress_toast(
+    title: impl Into<SharedString>,
+    fraction: Option<f32>,
+    label: String,
+) -> Notification {
+    let label = SharedString::from(label);
+    Notification::info(title)
+        .autohide(false)
+        .content(move |_, _, _| {
+            let bar = Progress::new("toast-progress")
+                .xsmall()
+                .color(rgb(0x60a5fa))
+                .loading(fraction.is_none())
+                .value(fraction.unwrap_or(0.0) * 100.0)
+                .flex_1();
+            let mut row = div()
+                .mt(px(8.0))
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .child(bar);
+            if !label.is_empty() {
+                row = row.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0xa1a1aa))
+                        .child(label.clone()),
+                );
+            }
+            row.into_any_element()
+        })
 }
 
 /// Dark tints over the Acrylic-blurred window: low enough that what is behind shows through,
@@ -698,7 +760,7 @@ impl PixoraApp {
 
     fn flush_pending(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         for note in std::mem::take(&mut self.pending_notifications) {
-            window.push_notification(note, cx);
+            window.push_notification(toast_style(note), cx);
         }
         for image in std::mem::take(&mut self.pending_dropped_images) {
             cx.drop_image(image, Some(window));
@@ -928,44 +990,59 @@ impl PixoraApp {
             return;
         }
         let n = paths.len();
-        let start = job.start_text(&paths);
-        // One toast per job: the start text is replaced in place by progress and then the result.
+        let title = job.start_text(&paths);
+        // One toast per job: the progress card turns into the result in place.
         let toast = SharedString::from(format!("job:{}", self.next_job));
         self.next_job += 1;
-        self.notify(
-            Notification::info(start.clone())
-                .id1::<JobToast>(toast.clone())
-                .autohide(false),
-        );
-        cx.notify();
+        let finished = Arc::new(AtomicUsize::new(0));
         cx.spawn(async move |this, cx| {
-            let mut saved: Vec<PathBuf> = Vec::new();
-            let mut failed: Vec<(String, String)> = Vec::new();
-            for (i, path) in paths.into_iter().enumerate() {
-                let name = file_name(&path);
-                let result = cx.background_spawn(async move { job.run(&path) }).await;
-                match result {
-                    Ok(out) => saved.push(out),
-                    Err(error) => failed.push((name, format!("{error:#}"))),
-                }
-                if n > 1 {
-                    let text = format!("{start} {}/{n}", i + 1);
-                    let toast = toast.clone();
-                    if this
-                        .update(cx, |this, cx| {
-                            this.notify(
-                                Notification::info(text)
-                                    .id1::<JobToast>(toast)
-                                    .autohide(false),
-                            );
-                            cx.notify();
-                        })
-                        .is_err()
-                    {
-                        return;
+            let work = {
+                let finished = finished.clone();
+                cx.background_spawn(async move {
+                    let mut saved: Vec<PathBuf> = Vec::new();
+                    let mut failed: Vec<(String, String)> = Vec::new();
+                    for path in paths {
+                        let name = file_name(&path);
+                        match job.run(&path) {
+                            Ok(out) => saved.push(out),
+                            Err(error) => failed.push((name, format!("{error:#}"))),
+                        }
+                        finished.fetch_add(1, Ordering::Relaxed);
                     }
+                    (saved, failed)
+                })
+            };
+            // A job that ends within one poll never shows a progress card, so quick batches do not
+            // flash a toast that is gone before it can be read.
+            while finished.load(Ordering::Relaxed) < n {
+                cx.background_executor()
+                    .timer(Duration::from_millis(300))
+                    .await;
+                let done = finished.load(Ordering::Relaxed);
+                if done >= n {
+                    break;
+                }
+                let note = if n > 1 {
+                    progress_toast(
+                        title.clone(),
+                        Some(done as f32 / n as f32),
+                        format!("{done} of {n}"),
+                    )
+                } else {
+                    progress_toast(title.clone(), None, String::new())
+                };
+                let note = note.id1::<JobToast>(toast.clone());
+                if this
+                    .update(cx, |this, cx| {
+                        this.notify(note);
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    return;
                 }
             }
+            let (saved, failed) = work.await;
             this.update(cx, |this, cx| {
                 let mut added = false;
                 for out in &saved {
@@ -984,12 +1061,25 @@ impl PixoraApp {
                     (1, None) => {
                         Notification::success(format!("Saved \"{}\"", file_name(&saved[0])))
                     }
-                    (1, Some((name, error))) => Notification::error(job.failure_text(name, error)),
+                    (1, Some((name, error))) => {
+                        let (headline, reason) = job.failure(name, error);
+                        Notification::error(reason).title(headline)
+                    }
                     (_, None) => Notification::success(format!("Saved {} photos", saved.len())),
-                    (_, Some((name, error))) => Notification::warning(format!(
-                        "Saved {} of {n} photos. \"{name}\": {error}",
-                        saved.len()
-                    )),
+                    (_, Some((name, error))) => {
+                        let (headline, reason) = job.failure(name, error);
+                        let more = match failed.len() - 1 {
+                            0 => String::new(),
+                            k => format!(" {k} more also failed."),
+                        };
+                        let detail = format!("{headline}: {reason}{more}");
+                        let title = format!("Saved {} of {n} photos", saved.len());
+                        if saved.is_empty() {
+                            Notification::error(detail).title(title)
+                        } else {
+                            Notification::warning(detail).title(title)
+                        }
+                    }
                 };
                 this.notify(note.id1::<JobToast>(toast));
                 cx.notify();
@@ -1089,13 +1179,14 @@ impl PixoraApp {
             (1, None) => {
                 Notification::success(format!("Moved \"{first_name}\" to the Recycle Bin"))
             }
-            (1, Some((name, error))) => Notification::error(format!(
-                "Could not move \"{name}\" to the Recycle Bin: {error}"
-            )),
+            (1, Some((name, error))) => Notification::error(short_error(&error))
+                .title(format!("Could not move \"{name}\" to the Recycle Bin")),
             (_, None) => Notification::success(format!("Moved {moved} photos to the Recycle Bin")),
             (_, Some((name, error))) => Notification::warning(format!(
-                "Moved {moved} of {n} photos to the Recycle Bin. \"{name}\": {error}"
-            )),
+                "Could not move \"{name}\": {}",
+                short_error(&error)
+            ))
+            .title(format!("Moved {moved} of {n} photos to the Recycle Bin")),
         };
         self.notify(note);
         cx.notify();
@@ -1222,7 +1313,7 @@ impl Render for PixoraApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{display_path, duplicates_to_reject, successor_after_removal};
+    use super::{display_path, duplicates_to_reject, short_error, successor_after_removal};
     use std::path::Path;
 
     #[test]
@@ -1264,5 +1355,16 @@ mod tests {
         assert_eq!(names([Flag::Reject, none, none]), ["small"]);
         assert_eq!(names([none, none, Flag::Pick]), ["big", "mid"]);
         assert_eq!(names([Flag::Reject; 3]), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn short_error_drops_repeats_and_long_tails() {
+        let chain = "Format error decoding Jpeg: Error parsing image. Illegal start bytes:6E6F: Error parsing image. Illegal start bytes:6E6F";
+        assert_eq!(
+            short_error(chain),
+            "Format error decoding Jpeg: Error parsing image. Illegal start bytes:6E6F"
+        );
+        let long = "x".repeat(300);
+        assert_eq!(short_error(&long).chars().count(), 141);
     }
 }

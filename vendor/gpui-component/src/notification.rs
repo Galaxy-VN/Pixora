@@ -22,14 +22,15 @@ use gpui_base::{
 use crate::{
     ActiveTheme as _, Edges, Icon, IconName, Sizable as _, StyledExt, TITLE_BAR_HEIGHT,
     animation::cubic_bezier,
-    button::{Button, ButtonVariants as _},
+    button::{Button, ButtonCustomVariant, ButtonVariants as _},
     styled::toast_shadow,
     v_flex,
 };
 
-const NOTIFICATION_TRANSITION_DURATION: Duration = Duration::from_millis(400);
-const NOTIFICATION_EXIT_DURATION: Duration = Duration::from_millis(200);
-const NOTIFICATION_TRANSITION_OFFSET: Pixels = px(96.);
+const NOTIFICATION_TRANSITION_DURATION: Duration = Duration::from_millis(220);
+const NOTIFICATION_EXIT_DURATION: Duration = Duration::from_millis(160);
+// A short rise: a long slide over the photo grid makes the half-faded card show what is behind it.
+const NOTIFICATION_TRANSITION_OFFSET: Pixels = px(16.);
 const DEFAULT_NOTIFICATION_WIDTH: Pixels = px(382.);
 const NOTIFICATION_ADVANCE_INTERVAL: Duration = Duration::from_millis(50);
 struct DismissRequest;
@@ -353,6 +354,14 @@ impl Notification {
         self
     }
 
+    /// How long an autohide toast stays: errors and warnings carry detail worth reading.
+    fn timeout(&self) -> Duration {
+        match self.type_ {
+            Some(NotificationType::Error | NotificationType::Warning) => Duration::from_secs(10),
+            _ => Duration::from_secs(5),
+        }
+    }
+
     /// Dismiss the notification.
     pub fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let _ = window;
@@ -428,6 +437,13 @@ impl Render for Notification {
         let has_icon = icon.is_some();
         let placement = self.placement.unwrap_or(cx.theme().notification.placement);
 
+        // A toast restyled with a text colour (a dark card) needs a close icon in that colour too.
+        let close_variant = self.style.text.color.map(|color| {
+            ButtonCustomVariant::new(cx)
+                .foreground(color)
+                .hover(color.opacity(0.15))
+                .active(color.opacity(0.25))
+        });
         BaseToast::new("notification")
             .transition_status(transition_status)
             .h_flex()
@@ -481,6 +497,7 @@ impl Render for Notification {
                             .accessibility_label("Close")
                             .ghost()
                             .xsmall()
+                            .when_some(close_variant, |button, variant| button.custom(variant))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 cx.stop_propagation();
                                 this.dismiss(window, cx);
@@ -857,6 +874,7 @@ impl NotificationList {
 
         let id = notification.id.clone();
         let autohide = notification.autohide;
+        let timeout = notification.timeout();
         let window_id = window.window_handle().window_id();
 
         // A same-id toast with no autohide timer (a progress toast) is still on screen: swap the
@@ -881,7 +899,7 @@ impl NotificationList {
                 // shortcut: this countdown does not pause while the stack is hovered; the
                 // manager's own timer cannot be armed for an entry that is already mounted.
                 cx.spawn_in(window, async move |view, cx| {
-                    cx.background_executor().timer(Duration::from_secs(5)).await;
+                    cx.background_executor().timer(timeout).await;
                     let _ = view.update_in(cx, |view, window, cx| {
                         let current = view
                             .notifications
@@ -931,7 +949,7 @@ impl NotificationList {
             id,
             notification,
             ToastOptions {
-                timeout: autohide.then_some(Duration::from_secs(5)),
+                timeout: autohide.then_some(timeout),
             },
             cx.background_executor().now(),
         );

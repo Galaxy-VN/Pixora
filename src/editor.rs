@@ -466,9 +466,12 @@ impl PixoraApp {
                         ));
                     }
                     Err(error) => {
-                        this.notify(gpui_kit::component::notification::Notification::error(
-                            format!("Save failed: {error}"),
-                        ));
+                        this.notify(
+                            gpui_kit::component::notification::Notification::error(
+                                crate::app::short_error(&error.to_string()),
+                            )
+                            .title("Could not save the copy"),
+                        );
                     }
                 }
                 cx.notify();

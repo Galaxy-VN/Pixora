@@ -16,7 +16,10 @@ use gpui_kit::{
 };
 use image::RgbaImage;
 
-use crate::app::{BAR_TINT, DarkButtonExt, JobToast, PixoraApp, ThumbState, file_name};
+use crate::app::{
+    BAR_TINT, DarkButtonExt, JobToast, PixoraApp, ThumbState, file_name, progress_toast,
+    short_error,
+};
 use crate::scan::unique_path;
 use crate::video::{Player, PlayerSettings, PlayerStatus, VideoView, format_time};
 use crate::viewer::{range_track, slider_track};
@@ -194,9 +197,10 @@ impl PixoraApp {
                 changed = true;
             }
             Some(Err(error)) => {
-                self.notify(Notification::error(format!(
-                    "Could not save frame: {error}"
-                )));
+                self.notify(
+                    Notification::error(short_error(&error.to_string()))
+                        .title("Could not save the frame"),
+                );
                 changed = true;
             }
             None => {}
@@ -397,11 +401,6 @@ impl PixoraApp {
         let name = file_name(&output);
         let toast = SharedString::from(format!("job:{}", self.next_job));
         self.next_job += 1;
-        self.notify(
-            Notification::info(format!("Exporting \"{name}\"… 0%"))
-                .id1::<JobToast>(toast.clone())
-                .autohide(false),
-        );
 
         let progress = Arc::new(AtomicU32::new(0));
         let done = Arc::new(AtomicBool::new(false));
@@ -425,18 +424,16 @@ impl PixoraApp {
                 cx.background_executor()
                     .timer(Duration::from_millis(250))
                     .await;
-                let text = format!(
-                    "Exporting \"{name}\"… {}%",
-                    progress.load(Ordering::Relaxed) / 10
-                );
-                let toast = toast.clone();
+                let percent = progress.load(Ordering::Relaxed) / 10;
+                let note = progress_toast(
+                    format!("Exporting \"{name}\""),
+                    Some(percent as f32 / 100.0),
+                    format!("{percent}%"),
+                )
+                .id1::<JobToast>(toast.clone());
                 if this
                     .update(cx, |this, cx| {
-                        this.notify(
-                            Notification::info(text)
-                                .id1::<JobToast>(toast)
-                                .autohide(false),
-                        );
+                        this.notify(note);
                         cx.notify();
                     })
                     .is_err()
@@ -457,7 +454,8 @@ impl PixoraApp {
                         };
                         Notification::success(format!("Saved \"{name}\"{suffix}"))
                     }
-                    Err(error) => Notification::error(format!("Could not export clip: {error:#}")),
+                    Err(error) => Notification::error(short_error(&format!("{error:#}")))
+                        .title("Could not export the clip"),
                 };
                 this.notify(note.id1::<JobToast>(toast));
                 cx.notify();
