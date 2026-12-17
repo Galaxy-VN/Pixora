@@ -29,7 +29,7 @@ fn path_key(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
-fn backup_corrupt(file: &Path) -> io::Result<PathBuf> {
+pub(crate) fn backup_corrupt(file: &Path) -> io::Result<PathBuf> {
     let backup = file.with_extension("json.bak");
     if !backup.exists() {
         return fs::rename(file, &backup).map(|()| backup);
@@ -138,6 +138,14 @@ impl Marks {
 
     pub fn get(&self, path: &Path) -> Mark {
         self.map.get(&path_key(path)).copied().unwrap_or_default()
+    }
+
+    pub fn matching(&self, keep: impl Fn(Mark) -> bool) -> Vec<PathBuf> {
+        self.map
+            .iter()
+            .filter(|(_, mark)| keep(**mark))
+            .map(|(key, _)| PathBuf::from(key))
+            .collect()
     }
 
     pub fn set(&mut self, path: &Path, mark: Mark) -> io::Result<()> {
@@ -350,6 +358,34 @@ mod tests {
                 flag: Flag::Reject,
             }
         );
+    }
+
+    #[test]
+    fn matching_returns_only_matching_paths() {
+        let temp = TempDir::new("matching");
+        let file = temp.0.join("marks.json");
+        let picked = temp.0.join("picked.jpg");
+        let rejected = temp.0.join("rejected.jpg");
+        let mut marks = Marks::load(file);
+        marks
+            .set(
+                &picked,
+                Mark {
+                    stars: 0,
+                    flag: Flag::Pick,
+                },
+            )
+            .expect("save picked");
+        marks
+            .set(
+                &rejected,
+                Mark {
+                    stars: 0,
+                    flag: Flag::Reject,
+                },
+            )
+            .expect("save rejected");
+        assert_eq!(marks.matching(|m| m.flag == Flag::Pick), vec![picked]);
     }
 
     #[test]

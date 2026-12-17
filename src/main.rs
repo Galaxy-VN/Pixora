@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod albums;
 mod app;
 mod catalog;
 mod conversion;
@@ -15,6 +16,7 @@ mod register;
 mod scan;
 mod settings;
 mod shell_queue;
+mod sidebar;
 mod thumbs;
 mod trim;
 mod update;
@@ -70,6 +72,31 @@ fn main() {
     let args: Vec<_> = std::env::args_os().collect();
     // `--system` targets all users (HKLM); the installer passes it for an all-users install.
     let system = args.iter().any(|arg| arg == "--system");
+    if let Some(i) = args.iter().position(|arg| arg == "--install-update") {
+        match args.get(i + 1..=i + 3) {
+            Some([staged, sha256, version]) => {
+                let staged = Path::new(staged);
+                let sha256 = sha256.to_string_lossy();
+                let version = version.to_string_lossy();
+                if let Err(error) = update::install(staged, &sha256, &version) {
+                    eprintln!("Could not install the update: {error:#}");
+                    std::process::exit(1);
+                }
+                std::process::exit(0);
+            }
+            _ => usage_error("Usage: pixora --install-update <file> <sha256> <version>"),
+        }
+    }
+    if args.iter().any(|arg| arg == "--apply-update") {
+        match update::install_elevated() {
+            Ok(()) => std::process::exit(0),
+            Err(error) if update::declined(&error) => std::process::exit(0),
+            Err(error) => {
+                eprintln!("Could not update Pixora: {error}");
+                std::process::exit(1);
+            }
+        }
+    }
     if let Some(i) = args.iter().position(|arg| arg == "--convert") {
         let target = args
             .get(i + 1)

@@ -1,6 +1,7 @@
 //! Self-update from GitHub Releases: download the portable exe, check it against GitHub's
 //! SHA-256, and swap it in place. Windows lets a running exe be renamed, so the next start
-//! already runs the new version.
+//! already runs the new version. A copy whose folder is not writable stages the download in
+//! `updates/` and asks for administrator approval when installing.
 
 use std::cmp::Ordering;
 use std::fs::{self, OpenOptions};
@@ -13,8 +14,13 @@ use std::time::Duration;
 use anyhow::{Result, anyhow};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_CANCELLED};
+use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+use windows_sys::Win32::UI::Shell::{
+    SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
+};
 use winreg::RegKey;
-use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
+use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE};
 
 use crate::settings::{Channel, Settings};
 
@@ -108,8 +114,6 @@ impl PartialOrd for Version {
 pub struct Release {
     /// Tag without the leading `v`.
     pub version: String,
-    /// The release's web page.
-    pub page: String,
     url: String,
     size: u64,
     sha256: String,
@@ -119,8 +123,12 @@ pub struct Release {
 pub enum Status {
     /// A newer exe is already in place; the next start runs it.
     Ready(String),
-    /// This copy cannot replace itself (for example an all-users install).
-    Available(Release),
+    /// A verified download waits in `updates/`; installing it needs administrator approval.
+    NeedsAdmin(String),
+}
+
+fn asset_name(version: &str) -> String {
+    format!("Pixora-{version}-portable-x64.exe")
 }
 
 fn release(item: &Value, current: &Version, channel: Channel) -> Option<(Version, Release)> {
@@ -133,7 +141,7 @@ fn release(item: &Value, current: &Version, channel: Channel) -> Option<(Version
         return None;
     }
     let name = tag.strip_prefix('v').unwrap_or(tag);
-    let asset_name = format!("Pixora-{name}-portable-x64.exe");
+    let asset_name = asset_name(name);
     let asset = item["assets"]
         .as_array()?
         .iter()
@@ -147,7 +155,6 @@ fn release(item: &Value, current: &Version, channel: Channel) -> Option<(Version
         version,
         Release {
             version: name.to_string(),
-            page: item["html_url"].as_str()?.to_string(),
             url: asset["browser_download_url"].as_str()?.to_string(),
             size: asset["size"].as_u64()?,
             sha256,
@@ -238,6 +245,41 @@ fn ready_version() -> Option<String> {
     (Version::parse(text)? > Version::current()).then(|| text.to_string())
 }
 
+/// A verified download staged in `updates/` waiting for administrator approval.
+pub struct Pending {
+    pub version: String,
+    sha256: String,
+    file: PathBuf,
+}
+
+fn parse_pending(text: &str, dir: &Path, current: &Version, channel: Channel) -> Option<Pending> {
+    let mut lines = text.lines();
+    let version_text = lines.next()?.trim();
+    let sha256 = lines.next()?;
+    let version = Version::parse(version_text)?;
+    if version <= *current || (channel == Channel::Stable && version.is_pre()) {
+        return None;
+    }
+    if sha256.len() != 64 || !sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let file = dir.join(asset_name(version_text));
+    if !file.is_file() {
+        return None;
+    }
+    Some(Pending {
+        version: version_text.to_string(),
+        sha256: sha256.to_string(),
+        file,
+    })
+}
+
+pub fn pending(channel: Channel) -> Option<Pending> {
+    let dir = updates_dir();
+    let text = fs::read_to_string(dir.join("pending")).ok()?;
+    parse_pending(&text, &dir, &Version::current(), channel)
+}
+
 /// Startup housekeeping, run on a background thread.
 pub fn clean_up() {
     let Ok(exe) = std::env::current_exe() else {
@@ -256,9 +298,8 @@ pub fn clean_up() {
         let leftover = name
             .strip_prefix(&prefix)
             .is_some_and(|rest| rest.bytes().all(|byte| byte.is_ascii_digit()));
-        if leftover {
+        if leftover && fs::remove_file(entry.path()).is_ok() {
             updated = true;
-            let _ = fs::remove_file(entry.path());
         }
     }
 
@@ -274,12 +315,23 @@ pub fn clean_up() {
     if stale {
         let _ = fs::remove_file(ready);
     }
+    if let Ok(text) = fs::read_to_string(updates.join("pending"))
+        && let Some(first_line) = text.lines().next()
+        && Version::parse(first_line).is_some_and(|version| version <= Version::current())
+    {
+        let _ = fs::remove_file(updates.join(asset_name(first_line.trim())));
+        let _ = fs::remove_file(updates.join("pending"));
+    }
 
     if updated {
-        if let Err(error) = fix_display_version(&exe) {
+        if let Err(error) = fix_display_version(
+            RegKey::predef(HKEY_CURRENT_USER),
+            &exe,
+            env!("CARGO_PKG_VERSION"),
+        ) {
             eprintln!("update: could not refresh the installed version: {error}");
         }
-        if crate::register::registered_here()
+        if crate::register::registered_here(false)
             && let Err(error) = crate::register::register(false)
         {
             eprintln!("update: could not refresh file associations: {error:#}");
@@ -288,18 +340,108 @@ pub fn clean_up() {
 }
 
 /// Settings > Apps shows the installer's `DisplayVersion`; keep it current after an update.
-fn fix_display_version(exe: &Path) -> io::Result<()> {
-    let key = RegKey::predef(HKEY_CURRENT_USER)
-        .open_subkey_with_flags(UNINSTALL_KEY, KEY_READ | KEY_WRITE)?;
+fn fix_display_version(hive: RegKey, exe: &Path, version: &str) -> io::Result<()> {
+    let key = hive.open_subkey_with_flags(UNINSTALL_KEY, KEY_READ | KEY_WRITE)?;
     let location: String = key.get_value("InstallLocation")?;
     let folder = exe.parent().unwrap_or(exe).to_string_lossy();
     if location
         .trim_end_matches('\\')
         .eq_ignore_ascii_case(&folder)
     {
-        key.set_value("DisplayVersion", &env!("CARGO_PKG_VERSION"))?;
+        key.set_value("DisplayVersion", &version)?;
     }
     Ok(())
+}
+
+fn install_at(exe: &Path, staged: &Path, sha256: &str) -> Result<()> {
+    let bytes = fs::read(staged)?;
+    if sha256_hex(&bytes) != sha256 {
+        return Err(anyhow!("download does not match GitHub's SHA-256"));
+    }
+    let new = with_suffix(exe, ".new");
+    fs::write(&new, &bytes)?;
+    if let Err(error) = swap_in(&new, exe) {
+        let _ = fs::remove_file(&new);
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+/// Runs elevated, from `--install-update`: swaps in the staged download, then refreshes the
+/// all-users uninstall entry and file associations.
+pub fn install(staged: &Path, sha256: &str, version: &str) -> Result<()> {
+    let exe = std::env::current_exe()?;
+    install_at(&exe, staged, sha256)?;
+    if let Err(error) = fix_display_version(RegKey::predef(HKEY_LOCAL_MACHINE), &exe, version) {
+        eprintln!("update: could not refresh the installed version: {error}");
+    }
+    if crate::register::registered_here(true)
+        && let Err(error) = Command::new(&exe)
+            .args(["--register", "--system"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+    {
+        eprintln!("update: could not refresh file associations: {error}");
+    }
+    Ok(())
+}
+
+/// Asks for UAC and waits for `--install-update` to finish.
+pub fn install_elevated() -> io::Result<()> {
+    let channel = crate::settings::load().update_channel;
+    let pending = pending(channel)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no downloaded update"))?;
+    let exe = std::env::current_exe()?;
+    let params = format!(
+        "--install-update \"{}\" {} {}",
+        pending.file.display(),
+        pending.sha256,
+        pending.version
+    );
+    let wide = |text: &str| -> Vec<u16> { text.encode_utf16().chain(std::iter::once(0)).collect() };
+    let verb = wide("runas");
+    let file = wide(&exe.to_string_lossy());
+    let parameters = wide(&params);
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+        lpVerb: verb.as_ptr(),
+        lpFile: file.as_ptr(),
+        lpParameters: parameters.as_ptr(),
+        nShow: 0, // SW_HIDE
+        ..Default::default()
+    };
+    // SAFETY: the wide strings outlive the call, `info` is a valid SHELLEXECUTEINFOW, and
+    // ShellExecuteExW returns a process handle in `hProcess` that is closed below.
+    unsafe {
+        if ShellExecuteExW(&mut info) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        WaitForSingleObject(info.hProcess, u32::MAX);
+        let mut code: u32 = 0;
+        GetExitCodeProcess(info.hProcess, &mut code);
+        CloseHandle(info.hProcess);
+        if code == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!(
+                "the installer exited with code {code}"
+            )))
+        }
+    }
+}
+
+/// True when the user declined the UAC prompt.
+pub fn declined(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(ERROR_CANCELLED as i32)
+}
+
+/// Launches `--apply-update` for the close path; returns its pid for foreground rights.
+pub fn install_on_exit() -> io::Result<u32> {
+    let child = Command::new(std::env::current_exe()?)
+        .arg("--apply-update")
+        .spawn()?;
+    Ok(child.id())
 }
 
 /// Removes the download lock when the holder finishes or fails.
@@ -347,10 +489,11 @@ pub fn run(settings: Settings, throttle: bool) -> Result<Option<Status>> {
         return Ok(None);
     }
     let dir = updates_dir();
+    let staged = pending(settings.update_channel);
     let stamp = dir.join("last-check");
     // Every photo opened from Explorer is a new process; the API allows 60 requests an hour.
     if throttle && age(&stamp).is_some_and(|age| age < CHECK_EVERY) {
-        return Ok(None);
+        return Ok(staged.map(|p| Status::NeedsAdmin(p.version)));
     }
     fs::create_dir_all(&dir)?;
     fs::write(&stamp, b"")?;
@@ -361,7 +504,7 @@ pub fn run(settings: Settings, throttle: bool) -> Result<Option<Status>> {
     };
     let json = String::from_utf8(fetch(&url, None)?)?;
     let Some(release) = pick(&json, &Version::current(), settings.update_channel) else {
-        return Ok(None);
+        return Ok(staged.map(|p| Status::NeedsAdmin(p.version)));
     };
 
     let exe = std::env::current_exe()?;
@@ -373,7 +516,28 @@ pub fn run(settings: Settings, throttle: bool) -> Result<Option<Status>> {
         .open(&probe)
         .is_err()
     {
-        return Ok(Some(Status::Available(release)));
+        if staged
+            .as_ref()
+            .is_some_and(|p| p.version == release.version)
+        {
+            return Ok(Some(Status::NeedsAdmin(release.version)));
+        }
+        let Some(_lock) = lock(&dir.join("lock"))? else {
+            return Ok(None);
+        };
+        let new = dir.join(asset_name(&release.version));
+        if let Err(error) = download(&release, &new) {
+            let _ = fs::remove_file(&new);
+            return Err(error);
+        }
+        fs::write(
+            dir.join("pending"),
+            format!("{}\n{}\n", release.version, release.sha256),
+        )?;
+        if let Some(old) = staged.as_ref().filter(|p| p.version != release.version) {
+            let _ = fs::remove_file(&old.file);
+        }
+        return Ok(Some(Status::NeedsAdmin(release.version)));
     }
     let _ = fs::remove_file(&probe);
 
@@ -541,7 +705,6 @@ mod tests {
         let json = item("v0.9.0", Some(digest()), true).to_string();
         let release = pick(&json, &version("0.8.0"), Channel::Stable).expect("newer release");
         assert_eq!(release.version, "0.9.0");
-        assert_eq!(release.page, "https://example.test/v0.9.0");
         assert_eq!(
             release.url,
             "https://example.test/Pixora-0.9.0-portable-x64.exe"
@@ -592,5 +755,81 @@ mod tests {
 
         assert!(swap_in(&with_suffix(&exe, ".new"), &exe).is_err());
         assert_eq!(fs::read(&exe).expect("read exe"), b"old");
+    }
+
+    #[test]
+    fn parse_pending_requires_newer_matching_download() {
+        let temp = TempDir::new("pending");
+        let file = temp.0.join("Pixora-0.9.1-portable-x64.exe");
+        fs::write(&file, b"new").expect("write staged");
+        let hash = "a".repeat(64);
+        let current = version("0.9.0");
+        let stable = parse_pending(
+            &format!("0.9.1\n{hash}\n"),
+            &temp.0,
+            &current,
+            Channel::Stable,
+        )
+        .expect("valid pending");
+        assert_eq!(stable.version, "0.9.1");
+        assert_eq!(stable.file, file);
+        assert!(
+            parse_pending(
+                &format!("0.9.0\n{hash}\n"),
+                &temp.0,
+                &current,
+                Channel::Stable
+            )
+            .is_none()
+        );
+
+        let pre = temp.0.join("Pixora-0.9.1-beta.1-portable-x64.exe");
+        fs::write(&pre, b"pre").expect("write prerelease");
+        let text = format!("0.9.1-beta.1\n{hash}\n");
+        assert!(parse_pending(&text, &temp.0, &current, Channel::Stable).is_none());
+        assert_eq!(
+            parse_pending(&text, &temp.0, &current, Channel::PreRelease).map(|p| p.version),
+            Some("0.9.1-beta.1".to_owned())
+        );
+
+        assert!(
+            parse_pending(
+                &format!("0.9.2\n{hash}\n"),
+                &temp.0,
+                &current,
+                Channel::Stable
+            )
+            .is_none()
+        );
+        assert!(
+            parse_pending(
+                &format!("0.9.1\n{}\n", "a".repeat(63)),
+                &temp.0,
+                &current,
+                Channel::Stable
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn install_at_checks_hash_then_swaps() {
+        let temp = TempDir::new("install-at");
+        let exe = temp.0.join("pixora.exe");
+        let staged = temp.0.join("staged.exe");
+        fs::write(&exe, b"old").expect("write exe");
+        fs::write(&staged, b"new").expect("write staged");
+
+        let error = install_at(&exe, &staged, &"0".repeat(64)).expect_err("wrong hash");
+        assert!(error.to_string().contains("does not match"));
+        assert_eq!(fs::read(&exe).expect("read exe"), b"old");
+        assert!(!with_suffix(&exe, ".new").exists());
+
+        install_at(&exe, &staged, &sha256_hex(b"new")).expect("install");
+        assert_eq!(fs::read(&exe).expect("read exe"), b"new");
+        assert_eq!(
+            fs::read(with_suffix(&exe, ".old")).expect("read old"),
+            b"old"
+        );
     }
 }

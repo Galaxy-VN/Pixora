@@ -6,19 +6,21 @@ use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMe
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{Disableable, Icon};
 use gpui_kit::{
-    Anchor, ClickEvent, ClipboardItem, Context, Div, Entity, InteractiveElement, Modifiers,
-    MouseButton, MouseDownEvent, ParentElement, SharedString, Styled, Window, div, img, px, rgb,
-    rgba, uniform_list,
+    Anchor, ClickEvent, ClipboardItem, Context, Div, DragMoveEvent, Entity, InteractiveElement,
+    IntoElement, Modifiers, MouseButton, MouseDownEvent, ParentElement, SharedString, Styled,
+    Window, div, img, px, rgb, rgba, uniform_list,
 };
 
 use super::app::{
-    BAR_TINT, DarkButtonExt, Filter, Job, PixoraApp, SURFACE_TINT, ThumbState, display_path,
+    BAR_TINT, DarkButtonExt, Filter, Job, PixoraApp, SURFACE_TINT, Source, ThumbState, display_path,
 };
 use super::marks::{Flag, Mark};
 use super::scan::{SortKey, is_editable, is_video, move_files};
+use super::sidebar::SidebarResize;
 use crate::catalog::{Criterion, MetaFilter, criterion_values};
 use crate::conversion::{SCALES, Target, is_noop};
 use crate::metadata::can_strip;
+use crate::settings::{SIDEBAR_MAX, SIDEBAR_MIN};
 use crate::{ClearSelection, Refresh, SelectAll};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -185,6 +187,55 @@ pub(super) fn wallpaper_item(
     )
 }
 
+/// "Add to album" entries: one per album, then "New album…".
+pub(super) fn album_items(
+    menu: PopupMenu,
+    view: &Entity<PixoraApp>,
+    paths: &[PathBuf],
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let albums: Vec<String> = view
+        .read(cx)
+        .albums
+        .list()
+        .iter()
+        .map(|album| album.name.clone())
+        .collect();
+    let has_albums = !albums.is_empty();
+    let mut menu = albums.into_iter().fold(menu, |menu, name| {
+        let batch = paths.to_vec();
+        menu.item(app_item(name.clone(), view, window, move |this, _, cx| {
+            this.add_to_album(&name, &batch, cx)
+        }))
+    });
+    if has_albums {
+        menu = menu.separator();
+    }
+    let batch = paths.to_vec();
+    menu.item(app_item(
+        "New album…",
+        view,
+        window,
+        move |this, window, cx| this.prompt_album_name(None, batch.clone(), window, cx),
+    ))
+}
+
+/// "Add to album ▸" submenu for one or many photos.
+pub(super) fn album_submenu(
+    menu: PopupMenu,
+    view: &Entity<PixoraApp>,
+    paths: &[PathBuf],
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let view = view.clone();
+    let paths = paths.to_vec();
+    menu.submenu("Add to album", window, cx, move |sub, window, cx| {
+        album_items(sub, &view, &paths, window, cx)
+    })
+}
+
 /// Context menu of a tile inside a multi-selection: acts on every selected photo.
 fn batch_menu(
     menu: PopupMenu,
@@ -197,9 +248,20 @@ fn batch_menu(
     let rating_view = view.clone();
     let menu = menu.label(format!("{n} selected")).separator();
     let menu = convert_submenu(menu, view, paths, window, cx);
+    let menu = menu.item(strip_item(view, window, paths));
+    let menu = album_submenu(menu, view, paths, window, cx);
+    let mut menu = menu.separator();
+    if matches!(view.read(cx).source, Some(Source::Album(_))) {
+        menu = menu
+            .item(app_item(
+                format!("Remove {n} from album"),
+                view,
+                window,
+                |this, window, cx| this.remove_from_album(this.selected_paths(), window, cx),
+            ))
+            .separator();
+    }
     let menu = menu
-        .item(strip_item(view, window, paths))
-        .separator()
         .item(app_item("Pick", view, window, |this, _, cx| {
             this.mark_selection(|m| m.flag = Flag::Pick, cx)
         }))
@@ -280,16 +342,16 @@ fn criterion_submenu(
 impl PixoraApp {
     pub(crate) fn render_gallery(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let up = self
-            .folder
-            .as_ref()
+            .folder()
             .and_then(|folder| folder.parent())
             .filter(|parent| !parent.as_os_str().is_empty())
             .map(PathBuf::from);
-        let folder_label = self
-            .folder
-            .as_ref()
-            .map(|folder| display_path(folder))
-            .unwrap_or_else(|| "No folder open".into());
+        let folder_label = match self.source.as_ref() {
+            Some(Source::Folder(folder)) => display_path(folder),
+            Some(Source::Smart(smart)) => format!("{} · all folders", smart.label()),
+            Some(Source::Album(name)) => format!("Album · {name}"),
+            None => "No folder open".into(),
+        };
         let picked = self
             .images
             .iter()
@@ -312,6 +374,27 @@ impl PixoraApp {
             .bg(rgba(BAR_TINT))
             .border_b(px(1.0))
             .border_color(rgb(0x27272a));
+        let sidebar_shown = self.settings.sidebar;
+        toolbar = toolbar.child(
+            Button::new("sidebar-toggle")
+                .icon(if sidebar_shown {
+                    IconName::PanelLeftClose
+                } else {
+                    IconName::PanelLeftOpen
+                })
+                .tooltip(if sidebar_shown {
+                    "Hide sidebar"
+                } else {
+                    "Show sidebar"
+                })
+                .ghost()
+                .on_dark(cx)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.settings.sidebar = !this.settings.sidebar;
+                    this.save_settings();
+                    cx.notify();
+                })),
+        );
         toolbar = toolbar.child(
             Button::new("up")
                 .icon(IconName::ArrowUp)
@@ -398,12 +481,16 @@ impl PixoraApp {
                             )
                         })
                         .separator();
-                    let menu = Criterion::ALL
-                        .into_iter()
-                        .fold(menu, |menu, c| {
-                            criterion_submenu(menu, c, &filter_view, window, cx)
-                        })
-                        .separator();
+                    let menu = if sidebar_shown {
+                        menu
+                    } else {
+                        Criterion::ALL
+                            .into_iter()
+                            .fold(menu, |menu, c| {
+                                criterion_submenu(menu, c, &filter_view, window, cx)
+                            })
+                            .separator()
+                    };
                     menu.item(
                         app_item("Clear filters", &filter_view, window, |this, _, cx| {
                             this.meta_filter = MetaFilter::default();
@@ -449,7 +536,14 @@ impl PixoraApp {
         );
 
         let thumb_size = self.thumb_size;
-        let folder_text = self.folder.as_deref().map(display_path);
+        let folder_text = self.folder().map(display_path);
+        let has_folder = folder_text.is_some();
+        let folder_pinned = self.folder().is_some_and(|folder| {
+            self.settings
+                .pinned_folders
+                .iter()
+                .any(|pinned| pinned == folder)
+        });
         if let Some(button) = self.update_button(cx) {
             toolbar = toolbar.child(button);
         }
@@ -498,12 +592,29 @@ impl PixoraApp {
                         )
                         .item(
                             app_item(
+                                if folder_pinned {
+                                    "Unpin folder from sidebar"
+                                } else {
+                                    "Pin folder to sidebar"
+                                },
+                                &view,
+                                window,
+                                |this, _, cx| {
+                                    if let Some(folder) = this.folder().map(Path::to_path_buf) {
+                                        this.toggle_pin(folder, cx);
+                                    }
+                                },
+                            )
+                            .disabled(!has_folder),
+                        )
+                        .item(
+                            app_item(
                                 format!("Move {rejected} rejected to _rejected…"),
                                 &view,
                                 window,
                                 |this, window, cx| this.prompt_move_rejected(window, cx),
                             )
-                            .disabled(rejected == 0),
+                            .disabled(rejected == 0 || !has_folder),
                         )
                         .item(
                             app_item(
@@ -525,7 +636,8 @@ impl PixoraApp {
         );
 
         let item_count = self.subdirs.len() + self.visible.len();
-        if self.folder.is_none() || item_count == 0 {
+        let viewport_width = window.viewport_size().width;
+        let content = if self.source.is_none() || item_count == 0 {
             let message = match (self.filter, self.duplicate_progress) {
                 (Filter::Duplicates, Some((done, total))) => {
                     format!("Finding duplicates… {done} / {total}")
@@ -534,54 +646,62 @@ impl PixoraApp {
                 _ if self.meta_filter.active_count() > 0 => {
                     "No photos match these filters".to_owned()
                 }
-                _ => "No photos here".to_owned(),
+                _ => match self.source.as_ref() {
+                    Some(Source::Smart(smart)) => smart.empty_text().to_owned(),
+                    Some(Source::Album(_)) => {
+                        "This album is empty. Right-click photos and choose Add to album."
+                            .to_owned()
+                    }
+                    _ => "No photos here".to_owned(),
+                },
             };
-            return div()
+            div()
                 .size_full()
                 .flex()
                 .flex_col()
-                .bg(rgba(SURFACE_TINT))
-                .child(toolbar)
+                .items_center()
+                .justify_center()
+                .gap(px(12.0))
+                .text_color(rgb(0xa1a1aa))
+                .child(message)
                 .child(
-                    div()
-                        .flex_1()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(12.0))
-                        .text_color(rgb(0xa1a1aa))
-                        .child(message)
-                        .child(
-                            Button::new("empty-open")
-                                .icon(IconName::FolderOpen)
-                                .label("Open folder")
-                                .primary()
-                                .on_click(cx.listener(|this, _, _, cx| this.choose_folder(cx))),
-                        ),
-                );
-        }
-
-        // Rows pad 10px per side and gap 8px; fit whole columns, then stretch tiles to fill the width.
-        let (pad, gap) = (20.0, 8.0);
-        let avail = (f32::from(window.viewport_size().width) - pad).max(1.0);
-        let cols = (((avail + gap) / (self.thumb_size.tile() + gap)) as usize).max(1);
-        let tile_px = (avail - gap * (cols - 1) as f32) / cols as f32;
-        let thumb_px = tile_px - (self.thumb_size.tile() - self.thumb_size.thumb());
-        let rows = item_count.div_ceil(cols);
-        let grid = uniform_list(
-            "grid",
-            rows,
-            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                this.render_grid_rows(range, cols, tile_px, thumb_px, cx)
-            }),
-        );
+                    Button::new("empty-open")
+                        .icon(IconName::FolderOpen)
+                        .label("Open folder")
+                        .primary()
+                        .on_click(cx.listener(|this, _, _, cx| this.choose_folder(cx))),
+                )
+                .into_any_element()
+        } else {
+            // Rows pad 10px per side and gap 8px; fit whole columns, then stretch tiles to fill the width.
+            let (pad, gap) = (20.0, 8.0);
+            let side = if self.settings.sidebar {
+                self.settings.sidebar_width.clamp(SIDEBAR_MIN, SIDEBAR_MAX)
+            } else {
+                0.0
+            };
+            let avail = (f32::from(viewport_width) - pad - side).max(1.0);
+            let cols = (((avail + gap) / (self.thumb_size.tile() + gap)) as usize).max(1);
+            let tile_px = (avail - gap * (cols - 1) as f32) / cols as f32;
+            let thumb_px = tile_px - (self.thumb_size.tile() - self.thumb_size.thumb());
+            let rows = item_count.div_ceil(cols);
+            let grid = uniform_list(
+                "grid",
+                rows,
+                cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                    this.render_grid_rows(range, cols, tile_px, thumb_px, cx)
+                }),
+            );
+            grid.size_full().into_any_element()
+        };
         let selection_bar = (!self.selected.is_empty()).then(|| {
             let paths = self.selected_paths();
             let strippable: Vec<PathBuf> = paths.iter().filter(|p| can_strip(p)).cloned().collect();
             let count = paths.len();
             let convert_view = selection_view.clone();
             let rating_view = selection_view.clone();
+            let album_view = selection_view.clone();
+            let album_paths = paths.clone();
             div()
                 .h(px(40.0))
                 .flex_shrink_0()
@@ -630,6 +750,16 @@ impl PixoraApp {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.start_job(strippable.clone(), Job::StripMetadata, cx)
                         })),
+                )
+                .child(
+                    Button::new("selection-album")
+                        .icon(IconName::Images)
+                        .label("Add to album")
+                        .ghost()
+                        .on_dark(cx)
+                        .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
+                            album_items(menu, &album_view, &album_paths, window, cx)
+                        }),
                 )
                 .child(
                     Button::new("selection-pick")
@@ -681,18 +811,35 @@ impl PixoraApp {
                         })),
                 )
         });
-        div()
+        let mut root = div()
+            .id("gallery-root")
             .size_full()
             .flex()
             .flex_col()
             .bg(rgba(SURFACE_TINT))
             .child(toolbar)
             .children(selection_bar)
-            .child(div().flex_1().min_h_0().child(grid.size_full()))
+            .on_drag_move(
+                cx.listener(|this, e: &DragMoveEvent<SidebarResize>, _, cx| {
+                    this.settings.sidebar_width = (f32::from(e.event.position.x)
+                        - f32::from(e.bounds.left()))
+                    .clamp(SIDEBAR_MIN, SIDEBAR_MAX);
+                    cx.notify();
+                }),
+            )
+            .on_drop(cx.listener(|this, _: &SidebarResize, _, _| this.save_settings()));
+        let body = div().flex_1().min_h_0().flex();
+        let body = if self.settings.sidebar {
+            body.child(self.render_sidebar(window, cx))
+        } else {
+            body
+        };
+        root = root.child(body.child(div().flex_1().min_w_0().h_full().child(content)));
+        div().size_full().child(root)
     }
 
     fn prompt_move_rejected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(folder) = self.folder.clone() else {
+        let Some(folder) = self.folder().map(Path::to_path_buf) else {
             return;
         };
         let rejected: Vec<_> = self
@@ -737,7 +884,9 @@ impl PixoraApp {
             match result {
                 Ok(new) => {
                     moved += 1;
-                    if self.marks.rename(&old, &new).is_err() {
+                    let mark_ok = self.marks.rename(&old, &new).is_ok();
+                    let album_ok = self.albums.move_path(&old, &new).is_ok();
+                    if !mark_ok || !album_ok {
                         mark_failed += 1;
                     }
                 }
@@ -756,7 +905,7 @@ impl PixoraApp {
             }
             if mark_failed > 0 {
                 problems.push(format!(
-                    "{mark_failed} ratings could not be saved after moving"
+                    "{mark_failed} ratings or album entries could not be updated after moving"
                 ));
             }
             self.notify(Notification::warning(problems.join("; ")));
@@ -839,6 +988,7 @@ impl PixoraApp {
                         .into_owned();
                     let menu_view = cx.entity();
                     let menu_path = path.clone();
+                    let pinned_now = self.settings.pinned_folders.contains(&path);
                     row = row.child(
                         div()
                             .id(SharedString::from(format!("dir:{}", path.display())))
@@ -874,6 +1024,18 @@ impl PixoraApp {
                                     window,
                                     &menu_path,
                                     |this, p, _, cx| this.open_folder(p.to_path_buf(), None, cx),
+                                ));
+                                let pin_label = if pinned_now {
+                                    "Unpin from sidebar"
+                                } else {
+                                    "Pin to sidebar"
+                                };
+                                let menu = menu.item(path_item(
+                                    pin_label,
+                                    &menu_view,
+                                    window,
+                                    &menu_path,
+                                    |this, p, _, cx| this.toggle_pin(p.to_path_buf(), cx),
                                 ));
                                 path_items(menu, &menu_path)
                             }),
@@ -1040,6 +1202,7 @@ impl PixoraApp {
                     let menu_view = cx.entity();
                     let menu_path = path.clone();
                     let editable = is_editable(&path);
+                    let in_album = matches!(self.source, Some(Source::Album(_)));
                     let batch_paths = if selected { batch.clone() } else { None };
                     row = row.child(tile.context_menu(move |menu, window, cx| {
                         if let Some(paths) = &batch_paths {
@@ -1126,6 +1289,18 @@ impl PixoraApp {
                         let mut menu = menu.item(strip_item(&menu_view, window, paths));
                         if !is_video(&menu_path) {
                             menu = menu.item(wallpaper_item(&menu_view, window, &menu_path));
+                        }
+                        menu = album_submenu(menu, &menu_view, paths, window, cx);
+                        if in_album {
+                            menu = menu.item(path_item(
+                                "Remove from album",
+                                &menu_view,
+                                window,
+                                &menu_path,
+                                |this, p, window, cx| {
+                                    this.remove_from_album(vec![p.to_path_buf()], window, cx)
+                                },
+                            ));
                         }
                         let menu = menu.separator();
                         path_items(menu, &menu_path).separator().item(path_item(

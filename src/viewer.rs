@@ -648,11 +648,8 @@ impl PixoraApp {
         self.reset_view();
         self.release_animation();
         self.release_video();
-        if let Some(folder) = &self.folder {
-            self.title = format!(
-                "Pixora — {}",
-                folder.file_name().unwrap_or_default().to_string_lossy()
-            );
+        if self.source.is_some() {
+            self.title = format!("Pixora — {}", self.source_title());
         }
         window.focus(&self.focus, cx);
     }

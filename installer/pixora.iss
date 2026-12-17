@@ -32,7 +32,9 @@ OutputDir=..\dist
 OutputBaseFilename=Pixora-{#AppVersion}-setup
 Compression=lzma2/max
 SolidCompression=yes
-WizardStyle=modern
+WizardStyle=modern dark
+WizardImageFile=..\assets\installer-wizard.png
+WizardSmallImageFile=..\assets\installer-small.png
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
@@ -53,3 +55,7 @@ Filename: "{app}\pixora.exe"; Description: "{cm:LaunchProgram,Pixora}"; Flags: n
 [UninstallRun]
 Filename: "{app}\pixora.exe"; Parameters: "--unregister"; Flags: runhidden waituntilterminated; RunOnceId: "UnregisterUser"; Check: not IsAdminInstallMode
 Filename: "{app}\pixora.exe"; Parameters: "--unregister --system"; Flags: runhidden waituntilterminated; RunOnceId: "UnregisterSystem"; Check: IsAdminInstallMode
+
+[UninstallDelete]
+Type: files; Name: "{app}\pixora.exe.old*"
+Type: files; Name: "{app}\pixora.exe.new"

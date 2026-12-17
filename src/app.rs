@@ -7,7 +7,7 @@ use std::time::Duration;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
-use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::slider::{SliderEvent, SliderScale, SliderState};
 use gpui_kit::component::switch::Switch;
@@ -19,7 +19,8 @@ use gpui_kit::{
     Task, Window, div, point, px, rgb, size,
 };
 
-use crate::catalog::{MetaFilter, PhotoMeta, fingerprint, group_duplicates, read_meta};
+use crate::albums::Albums;
+use crate::catalog::{Criterion, MetaFilter, PhotoMeta, fingerprint, group_duplicates, read_meta};
 use crate::conversion::{Target, convert};
 use crate::editor::EditSession;
 use crate::gallery::ThumbSize;
@@ -31,6 +32,7 @@ use crate::thumbs::{Frames, decode_thumbnail, read_dimensions};
 use crate::update::Status;
 use crate::video_viewer::{TrimRange, VideoState};
 use crate::{MoveToRecycleBin, Refresh};
+use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 
 pub(super) struct JobToast;
 
@@ -171,6 +173,50 @@ pub enum Filter {
     Duplicates,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Smart {
+    Picked,
+    FourStars,
+    FiveStars,
+}
+
+impl Smart {
+    pub const ALL: [Smart; 3] = [Self::Picked, Self::FourStars, Self::FiveStars];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Picked => "Picked",
+            Self::FourStars => "4 stars and up",
+            Self::FiveStars => "5 stars",
+        }
+    }
+
+    pub fn matches(self, mark: Mark) -> bool {
+        match self {
+            Self::Picked => mark.flag == Flag::Pick,
+            Self::FourStars => mark.stars >= 4,
+            Self::FiveStars => mark.stars == 5,
+        }
+    }
+
+    pub(super) fn empty_text(self) -> &'static str {
+        match self {
+            Self::Picked => "No picked photos yet",
+            Self::FourStars => "No photos rated 4 stars or higher",
+            Self::FiveStars => "No 5-star photos",
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum Source {
+    Folder(PathBuf),
+    Smart(Smart),
+    Album(String),
+}
+
+pub(super) type Facets = Vec<(Criterion, Vec<(String, usize)>)>;
+
 #[derive(Clone)]
 pub enum ThumbState {
     Loading,
@@ -179,7 +225,14 @@ pub enum ThumbState {
 }
 
 pub struct PixoraApp {
-    pub(super) folder: Option<PathBuf>,
+    pub(super) source: Option<Source>,
+    pub(super) albums: Albums,
+    pub(super) places: Vec<(&'static str, IconName, PathBuf)>,
+    pub(super) tree_root: Option<PathBuf>,
+    pub(super) tree_open: HashSet<PathBuf>,
+    pub(super) tree_children: HashMap<PathBuf, Vec<PathBuf>>,
+    pub(super) sidebar_closed: HashSet<&'static str>,
+    pub(super) facets: Option<Facets>,
     pub(super) subdirs: Vec<PathBuf>,
     pub(super) images: Vec<PathBuf>,
     pub(super) visible: Vec<usize>,
@@ -255,6 +308,7 @@ pub struct PixoraApp {
     pub(super) settings: Settings,
     pub(super) update: Option<Status>,
     update_task: Option<Task<()>>,
+    install_task: Option<Task<()>>,
 }
 
 impl PixoraApp {
@@ -351,8 +405,28 @@ impl PixoraApp {
                 }
             },
         );
+        let places = [
+            ("Pictures", IconName::Image, dirs::picture_dir()),
+            ("Videos", IconName::Video, dirs::video_dir()),
+            ("Desktop", IconName::Monitor, dirs::desktop_dir()),
+            ("Downloads", IconName::Download, dirs::download_dir()),
+        ]
+        .into_iter()
+        .filter_map(|(label, icon, dir)| {
+            let dir = dir?;
+            dir.is_dir()
+                .then(|| (label, icon, dir.canonicalize().unwrap_or(dir)))
+        })
+        .collect();
         let mut app = Self {
-            folder: None,
+            source: None,
+            albums: Albums::load(crate::albums::store_path()),
+            places,
+            tree_root: None,
+            tree_open: HashSet::new(),
+            tree_children: HashMap::new(),
+            sidebar_closed: HashSet::new(),
+            facets: None,
             subdirs: Vec::new(),
             images: Vec::new(),
             visible: Vec::new(),
@@ -426,6 +500,7 @@ impl PixoraApp {
             settings: settings::load(),
             update: None,
             update_task: None,
+            install_task: None,
         };
 
         if let Some(path) = start {
@@ -440,32 +515,120 @@ impl PixoraApp {
             } else {
                 app.open_folder(path, None, cx);
             }
-        } else if let Some(profile) = std::env::var_os("USERPROFILE") {
-            let pictures = PathBuf::from(profile).join("Pictures");
-            if pictures.is_dir() {
-                app.open_folder(pictures, None, cx);
-            }
+        } else {
+            app.open_default(cx);
         }
 
         window.focus(&app.focus, cx);
         app.start_update_check(true, cx);
+        let view = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |_, cx| {
+            if view.upgrade().is_some_and(|v| {
+                let v = v.read(cx);
+                matches!(v.update, Some(Status::NeedsAdmin(_))) && v.install_task.is_none()
+            }) {
+                match crate::update::install_on_exit() {
+                    Ok(pid) => {
+                        // SAFETY: only grants foreground rights to the update prompt.
+                        unsafe { AllowSetForegroundWindow(pid) };
+                    }
+                    Err(error) => eprintln!("update: {error}"),
+                }
+            }
+            true
+        });
         app
     }
 
     pub fn open_folder(&mut self, dir: PathBuf, select: Option<PathBuf>, cx: &mut Context<Self>) {
-        let dir = dir.canonicalize().unwrap_or(dir);
-        let (subdirs, images) = match scan_folder(&dir) {
-            Ok(scanned) => scanned,
-            Err(error) => {
-                self.notify(Notification::error(format!("Cannot open folder: {error}")));
-                cx.notify();
-                return;
+        self.open_source(Source::Folder(dir), select, cx);
+    }
+
+    pub(super) fn folder(&self) -> Option<&Path> {
+        match self.source.as_ref() {
+            Some(Source::Folder(dir)) => Some(dir.as_path()),
+            _ => None,
+        }
+    }
+
+    pub(super) fn source_title(&self) -> String {
+        match self.source.as_ref() {
+            Some(Source::Folder(dir)) => dir
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| display_path(dir)),
+            Some(Source::Smart(smart)) => smart.label().to_owned(),
+            Some(Source::Album(name)) => name.clone(),
+            None => "Pixora".to_owned(),
+        }
+    }
+
+    pub(super) fn open_default(&mut self, cx: &mut Context<Self>) {
+        let dir = self
+            .settings
+            .recent_folders
+            .iter()
+            .find(|dir| dir.is_dir())
+            .cloned()
+            .or_else(|| dirs::picture_dir().filter(|dir| dir.is_dir()));
+        if let Some(dir) = dir {
+            self.open_folder(dir, None, cx);
+        } else {
+            self.source = None;
+            self.images.clear();
+            self.subdirs.clear();
+            self.visible.clear();
+            self.facets = None;
+            self.title = "Pixora".into();
+            cx.notify();
+        }
+    }
+
+    fn refresh_tree(&mut self) {
+        let paths: Vec<PathBuf> = self.tree_open.iter().cloned().collect();
+        self.tree_children = paths
+            .into_iter()
+            .map(|dir| {
+                let children = scan_folder(&dir)
+                    .map(|(subdirs, _)| subdirs)
+                    .unwrap_or_default();
+                (dir, children)
+            })
+            .collect();
+    }
+
+    pub fn open_source(&mut self, source: Source, select: Option<PathBuf>, cx: &mut Context<Self>) {
+        let (source, subdirs, images) = match source {
+            Source::Folder(dir) => {
+                let dir = dir.canonicalize().unwrap_or(dir);
+                match scan_folder(&dir) {
+                    Ok((subdirs, images)) => (Source::Folder(dir), subdirs, images),
+                    Err(error) => {
+                        self.notify(Notification::error(format!("Cannot open folder: {error}")));
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+            Source::Smart(smart) => (
+                Source::Smart(smart),
+                Vec::new(),
+                existing_media(self.marks.matching(|mark| smart.matches(mark))),
+            ),
+            Source::Album(name) => {
+                let Some(album) = self.albums.get(&name) else {
+                    self.notify(Notification::error(format!("Album \"{name}\" not found")));
+                    cx.notify();
+                    return;
+                };
+                let images = existing_media(album.paths.clone());
+                (Source::Album(name), Vec::new(), images)
             }
         };
 
-        // Refresh and move-rejected reopen the same folder and must keep the user's filters and selection.
-        let same_folder = self.folder.as_deref() == Some(dir.as_path());
-        if !same_folder {
+        // Refresh and move-rejected reopen the same source and must keep the user's filters and selection.
+        let same_source = self.source.as_ref() == Some(&source);
+        if !same_source {
             self.selected.clear();
             self.select_anchor = None;
             self.meta_filter = MetaFilter::default();
@@ -481,11 +644,40 @@ impl PixoraApp {
         self.viewer_cache_dirty = true;
         self.release_animation();
         self.release_video();
-        self.folder = Some(dir.clone());
+        if let Source::Folder(dir) = &source {
+            if !same_source && self.settings.recent_folders.first() != Some(dir) {
+                settings::remember(&mut self.settings.recent_folders, dir);
+                self.save_settings();
+            }
+            if self
+                .tree_root
+                .as_ref()
+                .is_none_or(|root| !dir.starts_with(root))
+            {
+                self.tree_root = Some(dir.clone());
+                self.tree_open.clear();
+            }
+            if let Some(root) = &self.tree_root {
+                let mut path = dir.clone();
+                while path.starts_with(root) {
+                    self.tree_open.insert(path.clone());
+                    if &path == root {
+                        break;
+                    }
+                    match path.parent() {
+                        Some(parent) => path = parent.to_path_buf(),
+                        None => break,
+                    }
+                }
+            }
+            self.tree_children.insert(dir.clone(), subdirs.clone());
+        }
+        self.source = Some(source);
+        self.facets = None;
         self.subdirs = subdirs;
         self.images = images;
         sort_images(&mut self.images, self.sort_key, self.sort_descending);
-        if same_folder {
+        if same_source {
             let present: HashSet<&PathBuf> = self.images.iter().collect();
             self.selected.retain(|path| present.contains(path));
         }
@@ -511,12 +703,7 @@ impl PixoraApp {
             ));
         }
 
-        let name = dir
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
-        self.title = format!("Pixora — {name}");
+        self.title = format!("Pixora — {}", self.source_title());
         if selected.is_some()
             && let Some(path) = self.current_path()
         {
@@ -531,6 +718,191 @@ impl PixoraApp {
             self.load_info(cx);
         }
         cx.notify();
+    }
+
+    pub(super) fn add_to_album(&mut self, name: &str, paths: &[PathBuf], cx: &mut Context<Self>) {
+        match self.albums.add(name, paths) {
+            Ok(0) => self.notify(Notification::info(format!("Already in \"{name}\""))),
+            Ok(1) if paths.len() == 1 => self.notify(Notification::success(format!(
+                "Added \"{}\" to \"{name}\"",
+                file_name(&paths[0])
+            ))),
+            Ok(n) => self.notify(Notification::success(format!(
+                "Added {n} photos to \"{name}\""
+            ))),
+            Err(error) => self.notify(Notification::error(format!(
+                "Could not save album: {}",
+                short_error(&error.to_string())
+            ))),
+        }
+        cx.notify();
+    }
+
+    pub(super) fn remove_from_album(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(Source::Album(name)) = self.source.clone() else {
+            return;
+        };
+        match self.albums.remove(&name, &paths) {
+            Ok(()) => {
+                for path in paths {
+                    self.remove_image(&path, window, cx);
+                }
+            }
+            Err(error) => self.notify(Notification::error(format!(
+                "Could not save album: {}",
+                short_error(&error.to_string())
+            ))),
+        }
+        cx.notify();
+    }
+
+    pub(super) fn prompt_album_name(
+        &mut self,
+        rename: Option<String>,
+        add: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Album name")
+                .default_value(rename.clone().unwrap_or_default())
+        });
+        let view = cx.entity();
+        let title = match &rename {
+            Some(old) => format!("Rename album \"{old}\""),
+            None => "New album".to_owned(),
+        };
+        let ok_label = if rename.is_some() { "Rename" } else { "Create" };
+        let dialog_input = input.clone();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let text = rgb(0xe4e4e7);
+            let cancel = Button::new("album-cancel")
+                .label("Cancel")
+                .ghost()
+                .on_dark(cx)
+                .on_click(|_, window, cx| window.close_dialog(cx));
+            let ok = Button::new("album-ok").label(ok_label).primary().on_click({
+                let view = view.clone();
+                let input = dialog_input.clone();
+                let rename = rename.clone();
+                let add = add.clone();
+                move |_, window, cx| {
+                    let text = input.read(cx).value().to_string();
+                    let done = view.update(cx, |this, cx| {
+                        this.submit_album_name(rename.as_deref(), &text, &add, cx)
+                    });
+                    if done {
+                        window.close_dialog(cx);
+                    }
+                }
+            });
+            let confirm_view = view.clone();
+            let confirm_input = dialog_input.clone();
+            let confirm_rename = rename.clone();
+            let confirm_add = add.clone();
+            dialog
+                .title(title.clone())
+                .w(px(400.0))
+                .bg(rgb(0x1c1c1f))
+                .border_color(rgb(0x3f3f46))
+                .text_color(text)
+                .close_button(false)
+                .on_ok(move |_, _, cx| {
+                    let text = confirm_input.read(cx).value().to_string();
+                    confirm_view.update(cx, |this, cx| {
+                        this.submit_album_name(confirm_rename.as_deref(), &text, &confirm_add, cx)
+                    })
+                })
+                .child(Input::new(&dialog_input).text_color(rgb(0xe4e4e7)))
+                .footer(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .child(cancel)
+                        .child(ok),
+                )
+        });
+        input.update(cx, |state, cx| state.focus(window, cx));
+    }
+
+    fn submit_album_name(
+        &mut self,
+        rename: Option<&str>,
+        text: &str,
+        add: &[PathBuf],
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match rename {
+            Some(old) => match self.albums.rename(old, text) {
+                Ok(()) => {
+                    if self.source == Some(Source::Album(old.to_owned())) {
+                        self.source = Some(Source::Album(text.trim().to_owned()));
+                        self.title = format!("Pixora — {}", self.source_title());
+                    }
+                    cx.notify();
+                    true
+                }
+                Err(error) => {
+                    self.notify(Notification::error(error.to_string()));
+                    cx.notify();
+                    false
+                }
+            },
+            None => match self.albums.create(text) {
+                Ok(()) => {
+                    if !add.is_empty() {
+                        self.add_to_album(text.trim(), add, cx);
+                    }
+                    cx.notify();
+                    true
+                }
+                Err(error) => {
+                    self.notify(Notification::error(error.to_string()));
+                    cx.notify();
+                    false
+                }
+            },
+        }
+    }
+
+    pub(super) fn prompt_delete_album(
+        &mut self,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let receiver = window.prompt(
+            PromptLevel::Warning,
+            &format!("Delete album \"{name}\"?"),
+            Some("The photos stay where they are."),
+            &["Delete", "Cancel"],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if let Ok(0) = receiver.await {
+                this.update(cx, |this, cx| match this.albums.delete(&name) {
+                    Ok(()) => {
+                        if this.source == Some(Source::Album(name.clone())) {
+                            this.open_default(cx);
+                        }
+                        cx.notify();
+                    }
+                    Err(error) => {
+                        this.notify(Notification::error(error.to_string()));
+                        cx.notify();
+                    }
+                })
+                .ok();
+            }
+        })
+        .detach();
     }
 
     pub fn recompute_visible(&mut self) {
@@ -635,7 +1007,7 @@ impl PixoraApp {
         if self.update_task.is_some() {
             return;
         }
-        let settings = self.settings;
+        let settings = self.settings.clone();
         self.update_task = Some(cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
@@ -659,7 +1031,7 @@ impl PixoraApp {
         }));
     }
 
-    fn save_settings(&mut self) {
+    pub(super) fn save_settings(&mut self) {
         if let Err(error) = self.settings.save() {
             self.notify(Notification::error(format!(
                 "Could not save settings: {}",
@@ -673,7 +1045,7 @@ impl PixoraApp {
         self.save_settings();
         if on {
             self.start_update_check(false, cx);
-        } else if matches!(self.update, Some(Status::Available(_))) {
+        } else if matches!(self.update, Some(Status::NeedsAdmin(_))) {
             // `Ready` stays: that swap already happened.
             self.update = None;
         }
@@ -686,7 +1058,7 @@ impl PixoraApp {
         }
         self.settings.update_channel = channel;
         self.save_settings();
-        if matches!(self.update, Some(Status::Available(_))) {
+        if matches!(self.update, Some(Status::NeedsAdmin(_))) {
             self.update = None;
         }
         if self.settings.auto_update {
@@ -700,7 +1072,7 @@ impl PixoraApp {
         const CHANNEL_HINT: &str = "Pre-release also installs alpha, beta and rc builds.";
         let view = cx.entity();
         window.open_dialog(cx, move |dialog, _, cx| {
-            let settings = view.read(cx).settings;
+            let settings = view.read(cx).settings.clone();
             let toggle = view.clone();
             let text = rgb(0xe4e4e7);
             let muted = rgb(0xa1a1aa);
@@ -806,8 +1178,60 @@ impl PixoraApp {
         });
     }
 
-    /// "Restart to update" once a newer exe is in place; a link to the release page when this
-    /// copy cannot replace itself.
+    fn restart_args(&self) -> Vec<String> {
+        // Reopen what is on screen: the photo in the viewer, else the folder.
+        let target = if matches!(self.screen, Screen::Viewer) {
+            self.current_path()
+        } else {
+            self.folder().map(Path::to_path_buf)
+        };
+        target
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    fn install_and_restart(&mut self, cx: &mut Context<Self>) {
+        if self.install_task.is_some() {
+            return;
+        }
+        let args = self.restart_args();
+        self.install_task = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async { crate::update::install_elevated() })
+                .await;
+            this.update(cx, |this, cx| {
+                this.install_task = None;
+                match result {
+                    Ok(()) => match crate::update::restart(&args) {
+                        Ok(()) => cx.quit(),
+                        Err(e) => {
+                            this.notify(Notification::error(format!(
+                                "Could not restart: {}",
+                                short_error(&e.to_string())
+                            )));
+                        }
+                    },
+                    Err(e) if crate::update::declined(&e) => {
+                        this.notify(Notification::warning(
+                            "Pixora was not updated: administrator approval was declined.",
+                        ));
+                    }
+                    Err(e) => {
+                        this.notify(Notification::error(format!(
+                            "Could not install the update: {}",
+                            short_error(&e.to_string())
+                        )));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    /// "Restart to update" once a newer exe is in place or waits for administrator approval.
     pub(super) fn update_button(&self, cx: &mut Context<Self>) -> Option<Button> {
         Some(match self.update.as_ref()? {
             Status::Ready(_) => Button::new("update")
@@ -815,16 +1239,7 @@ impl PixoraApp {
                 .label("Restart to update")
                 .primary()
                 .on_click(cx.listener(|this, _, _, cx| {
-                    // Reopen what is on screen: the photo in the viewer, else the folder.
-                    let target = if matches!(this.screen, Screen::Viewer) {
-                        this.current_path()
-                    } else {
-                        this.folder.clone()
-                    };
-                    let args: Vec<String> = target
-                        .iter()
-                        .map(|path| path.to_string_lossy().into_owned())
-                        .collect();
+                    let args = this.restart_args();
                     match crate::update::restart(&args) {
                         Ok(()) => cx.quit(),
                         Err(error) => {
@@ -836,15 +1251,14 @@ impl PixoraApp {
                         }
                     }
                 })),
-            Status::Available(release) => {
-                let page = release.page.clone();
-                Button::new("update")
-                    .icon(IconName::ExternalLink)
-                    .label(format!("Pixora {} available", release.version))
-                    .ghost()
-                    .on_dark(cx)
-                    .on_click(move |_, _, cx| cx.open_url(&page))
-            }
+            Status::NeedsAdmin(_) => Button::new("update")
+                .icon(IconName::RefreshCw)
+                .label("Restart to update")
+                .primary()
+                .loading(self.install_task.is_some())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.install_and_restart(cx);
+                })),
         })
     }
 
@@ -1081,6 +1495,7 @@ impl PixoraApp {
             this.update(cx, |this, cx| {
                 this.meta = meta;
                 this.meta_loading = false;
+                this.facets = None;
                 this.recompute_visible();
                 cx.notify();
             })
@@ -1277,15 +1692,14 @@ impl PixoraApp {
             this.update(cx, |this, cx| {
                 let mut added = false;
                 for out in &saved {
-                    if is_image(out)
-                        && this.folder.as_deref() == out.parent()
-                        && !this.images.contains(out)
+                    if is_image(out) && this.folder() == out.parent() && !this.images.contains(out)
                     {
                         this.images.push(out.clone());
                         added = true;
                     }
                 }
                 if added {
+                    this.facets = None;
                     this.set_sort(this.sort_key, this.sort_descending, cx);
                 }
                 let note = match (n, failed.first()) {
@@ -1321,13 +1735,19 @@ impl PixoraApp {
     }
 
     /// Drops `path` from the in-memory list after it left the folder.
-    fn remove_image(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn remove_image(
+        &mut self,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(index) = self.images.iter().position(|p| p == path) else {
             return;
         };
         let viewing = matches!(self.screen, Screen::Viewer) && self.current == index;
         let next = successor_after_removal(&self.visible, index);
         self.images.remove(index);
+        self.facets = None;
         self.selected.remove(path);
         if self.select_anchor.as_deref() == Some(path) {
             self.select_anchor = None;
@@ -1424,12 +1844,13 @@ impl PixoraApp {
     }
 
     pub(super) fn on_refresh(&mut self, _: &Refresh, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(folder) = self.folder.clone() else {
+        let Some(source) = self.source.clone() else {
             return;
         };
+        self.refresh_tree();
         match self.screen {
-            Screen::Gallery => self.open_folder(folder, None, cx),
-            Screen::Viewer => self.open_folder(folder, self.current_path(), cx),
+            Screen::Gallery => self.open_source(source, None, cx),
+            Screen::Viewer => self.open_source(source, self.current_path(), cx),
             Screen::Editor(_) => {}
         }
     }
@@ -1453,6 +1874,14 @@ impl PixoraApp {
         }
     }
 }
+fn existing_media(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    // shortcut: stats every path on the UI thread; move to a background task if albums grow to thousands of photos.
+    paths
+        .into_iter()
+        .filter(|path| path.is_file() && (is_image(path) || is_video(path)))
+        .collect()
+}
+
 pub(super) fn display_path(path: &Path) -> String {
     let text = path.to_string_lossy();
     if let Some(rest) = text.strip_prefix("\\\\?\\UNC\\") {

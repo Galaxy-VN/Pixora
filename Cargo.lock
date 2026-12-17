@@ -5392,6 +5392,7 @@ dependencies = [
  "anyhow",
  "avif-decode",
  "avif-parse",
+ "dirs 6.0.0",
  "gpui-kit",
  "heif-oxide",
  "image",

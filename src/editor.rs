@@ -455,8 +455,8 @@ impl PixoraApp {
                         if let Some(preview) = preview {
                             this.queue_drop_image(preview);
                         }
-                        if let Some(folder) = this.folder.clone() {
-                            this.open_folder(folder, Some(new_path.clone()), cx);
+                        if let Some(parent) = new_path.parent() {
+                            this.open_folder(parent.to_path_buf(), Some(new_path.clone()), cx);
                         }
                         this.notify(gpui_kit::component::notification::Notification::success(
                             format!(

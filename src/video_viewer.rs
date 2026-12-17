@@ -212,8 +212,9 @@ impl PixoraApp {
 
     /// Lists a file the app just wrote next to the photos it is showing.
     fn add_saved(&mut self, out: &Path, cx: &mut Context<Self>) {
-        if self.folder.as_deref() == out.parent() && !self.images.iter().any(|path| path == out) {
+        if self.folder() == out.parent() && !self.images.iter().any(|path| path == out) {
             self.images.push(out.to_path_buf());
+            self.facets = None;
             self.set_sort(self.sort_key, self.sort_descending, cx);
         }
     }

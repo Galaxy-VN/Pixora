@@ -25,7 +25,7 @@ pub fn register(system: bool) -> Result<()> {
     let (application, _) = classes.create_subkey("Pixora.Image")?;
     application.set_value("", &"Pixora Image")?;
     let (icon, _) = application.create_subkey("DefaultIcon")?;
-    icon.set_value("", &format!("{executable},0"))?;
+    icon.set_value("", &format!("{executable},-2"))?;
     let (open, _) = application.create_subkey("shell\\open")?;
     let (command, _) = open.create_subkey("command")?;
     command.set_value("", &format!("\"{executable}\" \"%1\""))?;
@@ -33,7 +33,7 @@ pub fn register(system: bool) -> Result<()> {
     let (video, _) = classes.create_subkey("Pixora.Video")?;
     video.set_value("", &"Pixora Video")?;
     let (video_icon, _) = video.create_subkey("DefaultIcon")?;
-    video_icon.set_value("", &format!("{executable},0"))?;
+    video_icon.set_value("", &format!("{executable},-3"))?;
     let (video_open, _) = video.create_subkey("shell\\open")?;
     let (video_command, _) = video_open.create_subkey("command")?;
     video_command.set_value("", &format!("\"{executable}\" \"%1\""))?;
@@ -66,13 +66,14 @@ pub fn register(system: bool) -> Result<()> {
     Ok(())
 }
 
-/// True when this exact exe is the per-user "Pixora Image" handler, so an update re-registers
-/// only a copy the user already associated, never another copy's registration.
-pub fn registered_here() -> bool {
+/// True when this exact exe is the per-user (or, with `system`, all-users) "Pixora Image"
+/// handler, so an update re-registers only a copy the user already associated, never another
+/// copy's registration.
+pub fn registered_here(system: bool) -> bool {
     let Ok(executable) = std::env::current_exe() else {
         return false;
     };
-    root(false)
+    root(system)
         .open_subkey("Software\\Classes\\Pixora.Image\\shell\\open\\command")
         .and_then(|key| key.get_value::<String, _>(""))
         .is_ok_and(|command| command == format!("\"{}\" \"%1\"", executable.to_string_lossy()))

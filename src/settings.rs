@@ -1,7 +1,11 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+pub const SIDEBAR_MIN: f32 = 180.0;
+pub const SIDEBAR_MAX: f32 = 420.0;
+pub const RECENT_LIMIT: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -10,11 +14,15 @@ pub enum Channel {
     PreRelease,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct Settings {
     pub auto_update: bool,
     pub update_channel: Channel,
+    pub pinned_folders: Vec<PathBuf>,
+    pub recent_folders: Vec<PathBuf>,
+    pub sidebar: bool,
+    pub sidebar_width: f32,
 }
 
 impl Default for Settings {
@@ -28,8 +36,18 @@ impl Default for Settings {
         Self {
             auto_update: true,
             update_channel,
+            pinned_folders: Vec::new(),
+            recent_folders: Vec::new(),
+            sidebar: true,
+            sidebar_width: 240.0,
         }
     }
+}
+
+pub fn remember(list: &mut Vec<PathBuf>, dir: &Path) {
+    list.retain(|entry| entry != dir);
+    list.insert(0, dir.to_path_buf());
+    list.truncate(RECENT_LIMIT);
 }
 
 pub fn path() -> PathBuf {
@@ -72,6 +90,36 @@ mod tests {
                 .expect("parse stored values");
         assert!(!parsed.auto_update);
         assert_eq!(parsed.update_channel, Channel::PreRelease);
+    }
+
+    #[test]
+    fn stored_sidebar_values_are_read() {
+        let parsed: Settings = serde_json::from_str(
+            r#"{"pinned-folders":["C:\\a"],"recent-folders":["C:\\b","C:\\c"],"sidebar":false,"sidebar-width":300.0}"#,
+        )
+        .expect("parse sidebar settings");
+        assert_eq!(parsed.pinned_folders, vec![PathBuf::from(r"C:\a")]);
+        assert_eq!(
+            parsed.recent_folders,
+            vec![PathBuf::from(r"C:\b"), PathBuf::from(r"C:\c")]
+        );
+        assert!(!parsed.sidebar);
+        assert_eq!(parsed.sidebar_width, 300.0);
+    }
+
+    #[test]
+    fn remember_moves_to_front_dedupes_and_caps() {
+        let mut list = Vec::new();
+        let dirs: Vec<PathBuf> = (0..10).map(|i| PathBuf::from(format!("d{i}"))).collect();
+        for dir in &dirs {
+            remember(&mut list, dir);
+        }
+        assert_eq!(list.len(), RECENT_LIMIT);
+        assert_eq!(list[0], dirs[9]);
+        remember(&mut list, &dirs[5]);
+        assert_eq!(list[0], dirs[5]);
+        assert_eq!(list.len(), RECENT_LIMIT);
+        assert_eq!(list.iter().filter(|dir| *dir == &dirs[5]).count(), 1);
     }
 
     #[test]

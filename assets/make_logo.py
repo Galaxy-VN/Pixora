@@ -1,4 +1,5 @@
-"""Regenerates assets/logo.png and assets/pixora.ico (needs Pillow + numpy).
+"""Regenerates assets/logo.png, assets/pixora.ico, assets/file-image.ico, assets/file-video.ico,
+assets/installer-small.png and assets/installer-wizard.png (needs Pillow + numpy).
 
 Style: "soft depth" dark charcoal tile, white photo frame with a Rust-orange scene and a warm glow.
 """
@@ -114,8 +115,83 @@ def render(detailed):
     return icon.resize((1024, 1024), Image.LANCZOS)
 
 
+def file_icon(kind, detailed):
+    """Dark document with a folded corner and an orange photo or play glyph."""
+    page = rounded((176, 56, 848, 968), 64)
+    ImageDraw.Draw(page).polygon([(u(680), u(56)), (u(848), u(56)), (u(848), u(224))], fill=0)
+    icon = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+    icon.paste(vertical(TILE_TOP, TILE_BOTTOM, 56, 968), (0, 0), page)
+    fold = Image.new("L", (S, S), 0)
+    ImageDraw.Draw(fold).polygon(
+        [(u(680), u(56)), (u(680), u(224)), (u(848), u(224))], fill=255
+    )
+    icon.paste((74, 74, 82, 255), (0, 0), fold)
+
+    if detailed:
+        rim = ImageChops.subtract(page, ImageChops.offset(page, 0, u(5))).filter(
+            ImageFilter.GaussianBlur(u(2))
+        )
+        icon.paste((255, 255, 255, 255), (0, 0), faded(rim, 70))
+        icon.paste(Image.alpha_composite(icon, glow(512, 640, 380, 170)), (0, 0), page)
+
+    if detailed:
+        box, frame, radius = (256, 452, 768, 836), 34, 56
+    else:
+        box, frame, radius = (216, 400, 808, 880), 56, 80
+    outer = rounded(box, radius)
+    icon.alpha_composite(shadow(outer, 16, 24, 120))
+    if kind == "image":
+        card, _ = photo_card(box, frame, radius)
+        icon.alpha_composite(card)
+    else:
+        icon.paste(FRAME + (255,), (0, 0), outer)
+        x0, y0, x1, y1 = box[0] + frame, box[1] + frame, box[2] - frame, box[3] - frame
+        inner = rounded((x0, y0, x1, y1), radius - frame * 0.6)
+        icon.paste(FRAME_INSIDE + (255,), (0, 0), inner)
+        w, h = x1 - x0, y1 - y0
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        play = Image.new("L", (S, S), 0)
+        ImageDraw.Draw(play).polygon(
+            [
+                (u(cx - 0.16 * w), u(cy - 0.22 * h)),
+                (u(cx - 0.16 * w), u(cy + 0.22 * h)),
+                (u(cx + 0.2 * w), u(cy)),
+            ],
+            fill=255,
+        )
+        icon.paste(vertical(ORANGE_LIGHT, ORANGE_DARK, y0, y1), (0, 0), play)
+    return icon.resize((1024, 1024), Image.LANCZOS)
+
+
 full, simple = render(True), render(False)
 full.resize((512, 512), Image.LANCZOS).save(HERE / "logo.png")
 # Pillow only resizes from the last appended frame, so supply every size; tiny ones use the simple mark.
 frames = [(simple if s <= 24 else full).resize((s, s), Image.LANCZOS) for s in (256, 128, 64, 48, 32, 24, 16)]
 frames[0].save(HERE / "pixora.ico", sizes=[f.size for f in frames], append_images=frames[1:])
+
+full.resize((124, 124), Image.LANCZOS).save(HERE / "installer-small.png")
+W, H = 430, 824
+top, bottom = np.array(TILE_TOP, float), np.array(TILE_BOTTOM, float)
+t = np.linspace(0, 1, H)[:, None, None]
+rgb = (top + (bottom - top) * t).repeat(W, axis=1).astype(np.uint8)
+wizard = Image.fromarray(rgb, "RGB").convert("RGBA")
+y, x = np.mgrid[0:H, 0:W]
+d = np.hypot(x - 215, y - 330) / 300
+alpha = (np.clip(1 - d, 0, 1) ** 2 * 150).astype(np.uint8)
+glow_layer = Image.new("RGBA", (W, H), GLOW + (0,))
+glow_layer.putalpha(Image.fromarray(alpha, "L"))
+wizard = Image.alpha_composite(wizard, glow_layer)
+wizard.alpha_composite(full.resize((240, 240), Image.LANCZOS), ((430 - 240) // 2, 210))
+wizard.save(HERE / "installer-wizard.png")
+
+for kind in ("image", "video"):
+    detailed_icon, simple_icon = file_icon(kind, True), file_icon(kind, False)
+    frames = [
+        (simple_icon if s <= 24 else detailed_icon).resize((s, s), Image.LANCZOS)
+        for s in (256, 128, 64, 48, 32, 24, 16)
+    ]
+    frames[0].save(
+        HERE / f"file-{kind}.ico",
+        sizes=[f.size for f in frames],
+        append_images=frames[1:],
+    )
