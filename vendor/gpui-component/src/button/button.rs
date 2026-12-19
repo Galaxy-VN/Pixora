@@ -6,21 +6,39 @@ use crate::{
     Size, StyleSized, StyledExt,
     button::ButtonIcon,
     h_flex,
+    icon::IconSource,
     select::Caret,
     spinner::Spinner,
     styled::{FocusLine, focus_style},
     tooltip::{ManagedTooltipExt as _, Tooltip},
 };
 use gpui::{
-    AnyElement, App, Background, ClickEvent, Corners, Edges, ElementId, FocusHandle, Hsla,
-    InteractiveElement, Interactivity, IntoElement, MouseButton, ParentElement, Pixels, RenderOnce,
-    Role, SharedString, StatefulInteractiveElement as _, StyleRefinement, Styled, Window, div,
+    AnimationExt as _, AnyElement, App, Background, ClickEvent, Corners, Edges,
+    ElementId, FocusHandle, Hsla, InteractiveElement, Interactivity, IntoElement, MouseButton,
+    ParentElement, Pixels, RenderOnce, Role, SharedString, SpringAnimation, SpringConfig,
+    StatefulInteractiveElement as _, StyleRefinement, Styled, Window, div,
     prelude::FluentBuilder as _, relative, transparent_white,
 };
 
 /// Ink of the focus line a filled button draws inside its fill: its own
 /// foreground, which the theme already keeps legible against that fill.
 const FOCUS_LINE_OPACITY: f32 = 0.6;
+/// Hover fill: critically damped, settles in about 150 ms.
+const HOVER_SPRING: SpringConfig = SpringConfig::new(900.0, 60.0, 1.0);
+/// Icon swap: under-damped so the new icon overshoots full size once.
+const ICON_POP_SPRING: SpringConfig = SpringConfig::new(700.0, 30.0, 1.0);
+/// How small a freshly swapped icon starts.
+const ICON_POP_DEPTH: f32 = 0.3;
+
+/// Whether the pointer is over the button, kept per button id for the hover fade.
+struct HoverMotion(bool);
+
+/// The icon and selected state last rendered, counting changes to pop the icon.
+struct IconMotion {
+    source: Option<IconSource>,
+    selected: bool,
+    turns: u32,
+}
 
 #[derive(Default, Clone, Copy)]
 pub enum ButtonRounded {
@@ -677,6 +695,44 @@ impl RenderOnce for Button {
                 .clone()
         });
         let is_focused = focus_handle.is_focused(window);
+        let hover_motion =
+            interactive.then(|| window.use_keyed_state(self.id.clone(), cx, |_, _| HoverMotion(false)));
+        let hovered = hover_motion.as_ref().is_some_and(|m| m.read(cx).0);
+        let hover_bg = style.hovered(self.outline, cx).bg;
+        let hover_solid = hover_bg.as_solid();
+        // A solid normal background fades into the hover fill; a transparent one fades in the hover colour.
+        let rest_bg = match normal_style.bg.as_solid() {
+            Some(color) if color.a != 0. => Some(color),
+            _ => hover_solid.map(|color| color.opacity(0.)),
+        };
+        // The fill fades; borders, text and the pressed colour still switch at once.
+        let fade_hover = interactive
+            && !selected
+            && hover_group.is_none()
+            && instance_style.background.is_none()
+            && hover_bg != normal_style.bg
+            && rest_bg.is_some()
+            && hover_solid.is_some();
+        let rest_bg = rest_bg.unwrap_or_default();
+        let hover_solid = hover_solid.unwrap_or_default();
+        let user_hover = self.on_hover.clone().filter(|_| hoverable);
+        let hover_handler: Option<Rc<dyn Fn(&bool, &mut Window, &mut App)>> =
+            (hover_motion.is_some() || user_hover.is_some()).then(|| {
+                let motion = hover_motion.clone();
+                Rc::new(move |is_hovered: &bool, window: &mut Window, cx: &mut App| {
+                    if let Some(motion) = &motion {
+                        motion.update(cx, |m, cx| {
+                            if m.0 != *is_hovered {
+                                m.0 = *is_hovered;
+                                cx.notify();
+                            }
+                        });
+                    }
+                    if let Some(user) = &user_hover {
+                        user(is_hovered, window, cx);
+                    }
+                }) as Rc<dyn Fn(&bool, &mut Window, &mut App)>
+            });
 
         let rounding = match self.rounded {
             ButtonRounded::Small => cx.theme().radius * 0.5,
@@ -763,7 +819,7 @@ impl RenderOnce for Button {
                         })
                     })
             })
-            .hover(|this| {
+            .hover(|mut this| {
                 // Always register the hover style: GPUI only refreshes the cached
                 // hover state while one is present. If a selected button skipped it,
                 // the stale state would keep hover colors after unselecting.
@@ -771,8 +827,10 @@ impl RenderOnce for Button {
                     return this;
                 }
                 let hover_style = style.hovered(self.outline, cx);
-                this.bg(hover_style.bg)
-                    .border_color(hover_style.border)
+                if !fade_hover {
+                    this = this.bg(hover_style.bg);
+                }
+                this.border_color(hover_style.border)
                     .text_color(hover_style.fg)
             })
             .line_height(relative(1.25))
@@ -786,6 +844,29 @@ impl RenderOnce for Button {
             .or_else(|| self.label.clone());
         // Like an HTML `title`, the tooltip describes the button.
         let description = self.tooltip.as_ref().map(|(tooltip, _)| tooltip.clone());
+        let pop_selected = self.selected;
+        let icon_source = self.icon.as_ref().and_then(ButtonIcon::icon_source).cloned();
+        let icon_motion = window.use_keyed_state(self.id.clone(), cx, |_, _| {
+            IconMotion {
+                source: icon_source.clone(),
+                selected: pop_selected,
+                turns: 0,
+            }
+        });
+        let turns = icon_motion.update(cx, |m, _| {
+            let changed = m.selected != pop_selected
+                || match (&m.source, &icon_source) {
+                    (Some(a), Some(b)) => !a.same(b),
+                    (None, None) => false,
+                    _ => true,
+                };
+            if changed {
+                m.turns = m.turns.wrapping_add(1);
+                m.source = icon_source;
+                m.selected = pop_selected;
+            }
+            m.turns
+        });
         // A loading button with no icon shows the spinner where an icon would sit.
         let icon = self.icon.or_else(|| {
             self.loading.then(|| {
@@ -815,7 +896,17 @@ impl RenderOnce for Button {
                 this.child(
                     icon.loading_icon(self.loading_icon)
                         .loading(self.loading)
-                        .with_size(icon_size),
+                        .with_size(icon_size)
+                        .with_spring(
+                            "icon-pop",
+                            SpringAnimation::new(ICON_POP_SPRING).to(turns as f32),
+                            move |icon, value| {
+                                icon.scale(
+                                    1.0 - ICON_POP_DEPTH
+                                        * (turns as f32 - value).clamp(-0.3, 1.0),
+                                )
+                            },
+                        ),
                 )
             })
             .when_some(self.label, |this, label| {
@@ -832,7 +923,7 @@ impl RenderOnce for Button {
                 this.when(has_content, |this| this.justify_between())
                     .child(Caret::new(self.size).text_color(normal_style.fg.opacity(0.75)))
             });
-        root.role(self.role.resolve(|| {
+        let element = root.role(self.role.resolve(|| {
             if self.variant.is_link() {
                 Role::Link
             } else {
@@ -915,22 +1006,19 @@ impl RenderOnce for Button {
         .when(loading, |this| {
             this.on_click(|_, _, cx| cx.stop_propagation())
         })
-        .when_some(self.on_hover.filter(|_| hoverable), |this, on_hover| {
-            this.on_hover(move |hovered, window, cx| {
-                on_hover(hovered, window, cx);
-            })
-        })
         .map(|this| {
             if let Some(builder) = self.tooltip_builder {
-                this.managed_tooltip_with(
+                this.managed_tooltip_with_hover(
                     tooltip_placement,
                     tooltip_show_delay,
+                    hover_handler,
                     move |window, cx| builder(window, cx),
                 )
             } else if let Some((tooltip, action)) = self.tooltip {
-                this.managed_tooltip_with(
+                this.managed_tooltip_with_hover(
                     tooltip_placement,
                     tooltip_show_delay,
+                    hover_handler,
                     move |window, cx| {
                         Tooltip::new(tooltip.clone())
                             .when_some(action.clone(), |this, (action, context)| {
@@ -943,12 +1031,25 @@ impl RenderOnce for Button {
                     },
                 )
             } else {
-                this
+                this.when_some(hover_handler, |this, handler| {
+                    this.on_hover(move |hovered, window, cx| handler(hovered, window, cx))
+                })
             }
         })
         .when(is_focused && self.focus_ring_enabled, |this| {
             focus_style(this, focus_line, window, cx)
-        })
+        });
+        element.with_spring(
+            self.id.clone(),
+            SpringAnimation::new(HOVER_SPRING).to(fade_hover && hovered),
+            move |this, phase| {
+                if fade_hover {
+                    this.bg(phase.interpolate_clamped(rest_bg, hover_solid))
+                } else {
+                    this
+                }
+            },
+        )
     }
 }
 

@@ -22,6 +22,16 @@ use gpui_kit::{
     img, point, px, relative, rgb, rgba, size,
 };
 
+/// A 44 px bottom row clipped to `open` of its height, sliding up from behind the row below it.
+fn revealed_row(open: f32, row: Div) -> Div {
+    div()
+        .relative()
+        .flex_shrink_0()
+        .h(px(44.0 * open))
+        .overflow_hidden()
+        .child(row.absolute().left_0().right_0().top_0())
+}
+
 impl PixoraApp {
     pub(crate) fn render_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let path = self.current_path();
@@ -171,6 +181,12 @@ impl PixoraApp {
                 .video
                 .as_ref()
                 .is_some_and(|video| video.status.audio_tracks >= 2);
+        self.info_reveal.set(self.show_info);
+        let info_open = self.info_reveal.sample(window, cx);
+        self.tracks_reveal.set(tracks_row);
+        self.trim_reveal.set(self.trim.is_some());
+        let tracks_open = self.tracks_reveal.sample(window, cx);
+        let trim_open = self.trim_reveal.sample(window, cx);
         let info_width = if self.show_info { 300.0 } else { 0.0 };
         let chrome_height = if self.fullscreen {
             0.0
@@ -329,16 +345,38 @@ impl PixoraApp {
                 ),
         );
         let mut content = div().flex_1().flex().min_h_0().child(area);
-        if self.show_info {
-            content = content.child(self.render_info_panel());
+        if info_open > 0.0 {
+            content = content.child(
+                div()
+                    .relative()
+                    .flex_shrink_0()
+                    .w(px(300.0 * info_open))
+                    .overflow_hidden()
+                    .child(
+                        self.render_info_panel()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left_0(),
+                    ),
+            );
         }
         root = root.child(content);
         if !self.fullscreen && is_video_path {
-            if tracks_row {
-                root = root.child(self.render_tracks_row(cx));
+            if tracks_open > 0.0 {
+                root = root.child(revealed_row(tracks_open, self.render_tracks_row(cx)));
             }
-            if self.trim.is_some() {
-                root = root.child(self.render_trim_row(cx));
+            if trim_open > 0.0 {
+                let row = if self.trim.is_some() {
+                    self.render_trim_row(cx)
+                } else {
+                    div()
+                        .h(px(44.0))
+                        .bg(rgba(BAR_TINT))
+                        .border_t(px(1.0))
+                        .border_color(rgb(0x27272a))
+                };
+                root = root.child(revealed_row(trim_open, row));
             }
             root = root.child(self.render_seek_row(cx));
         }
@@ -597,8 +635,6 @@ impl PixoraApp {
         self.show_info = !self.show_info;
         if self.show_info {
             self.load_info(cx);
-        } else {
-            self.info = None;
         }
         cx.notify();
     }

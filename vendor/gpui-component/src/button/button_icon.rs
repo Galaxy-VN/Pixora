@@ -1,5 +1,12 @@
-use crate::{Icon, Sizable, Size, progress::ProgressCircle, spinner::Spinner};
-use gpui::{App, IntoElement, RenderOnce, Window, prelude::FluentBuilder};
+use crate::{
+    Icon, Sizable, Size,
+    icon::IconSource,
+    progress::ProgressCircle,
+    spinner::Spinner,
+};
+use gpui::{
+    App, IntoElement, RenderOnce, Transformation, Window, prelude::FluentBuilder, size,
+};
 
 /// Button icon which can be an Icon, Spinner, or Progress use for `icon` method of Button.
 #[doc(hidden)]
@@ -9,6 +16,7 @@ pub struct ButtonIcon {
     loading_icon: Option<Icon>,
     loading: bool,
     size: Size,
+    scale: f32,
 }
 
 impl<T> From<T> for ButtonIcon
@@ -28,6 +36,19 @@ impl ButtonIcon {
             loading_icon: None,
             loading: false,
             size: Size::Medium,
+            scale: 1.0,
+        }
+    }
+
+    pub(crate) fn scale(mut self, scale: f32) -> Self {
+        self.scale = scale;
+        self
+    }
+
+    pub(crate) fn icon_source(&self) -> Option<&IconSource> {
+        match &self.icon {
+            ButtonIconVariant::Icon(icon) => Some(icon.source_ref()),
+            _ => None,
         }
     }
 
@@ -123,6 +144,14 @@ impl RenderOnce for ButtonIcon {
                     .when_some(self.loading_icon, |this, icon| this.icon(icon))
                     .with_size(self.size)
                     .into_any_element()
+            }
+        } else if (self.scale - 1.0).abs() > f32::EPSILON {
+            match self.icon {
+                ButtonIconVariant::Icon(icon) => icon
+                    .with_size(self.size)
+                    .transform(Transformation::scale(size(self.scale, self.scale)))
+                    .into_any_element(),
+                other => other.with_size(self.size).into_any_element(),
             }
         } else {
             self.icon.with_size(self.size).into_any_element()

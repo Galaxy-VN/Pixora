@@ -694,122 +694,145 @@ impl PixoraApp {
             );
             grid.size_full().into_any_element()
         };
-        let selection_bar = (!self.selected.is_empty()).then(|| {
-            let paths = self.selected_paths();
-            let strippable: Vec<PathBuf> = paths.iter().filter(|p| can_strip(p)).cloned().collect();
-            let count = paths.len();
-            let convert_view = selection_view.clone();
-            let rating_view = selection_view.clone();
-            let album_view = selection_view.clone();
-            let album_paths = paths.clone();
+        self.selection_reveal.set(!self.selected.is_empty());
+        let selection_open = self.selection_reveal.sample(window, cx);
+        let selection_bar = (selection_open > 0.0).then(|| {
+            let bar = if self.selected.is_empty() {
+                div()
+                    .h(px(40.0))
+                    .bg(rgba(BAR_TINT))
+                    .border_b(px(1.0))
+                    .border_color(rgb(0x27272a))
+            } else {
+                let paths = self.selected_paths();
+                let strippable: Vec<PathBuf> =
+                    paths.iter().filter(|p| can_strip(p)).cloned().collect();
+                let count = paths.len();
+                let convert_view = selection_view.clone();
+                let rating_view = selection_view.clone();
+                let album_view = selection_view.clone();
+                let album_paths = paths.clone();
+                div()
+                    .h(px(40.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .px(px(10.0))
+                    .bg(rgba(BAR_TINT))
+                    .border_b(px(1.0))
+                    .border_color(rgb(0x27272a))
+                    .child(
+                        Button::new("selection-clear")
+                            .icon(IconName::X)
+                            .tooltip("Clear selection (Esc)")
+                            .ghost()
+                            .on_dark(cx)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.selected.clear();
+                                this.select_anchor = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_color(rgb(0xe4e4e7))
+                            .text_size(px(13.0))
+                            .child(format!("{count} selected")),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("selection-convert")
+                            .label("Convert to")
+                            .ghost()
+                            .on_dark(cx)
+                            .dropdown_menu_with_anchor(
+                                Anchor::TopRight,
+                                move |menu, window, cx| {
+                                    convert_items(menu, &convert_view, &paths, window, cx)
+                                },
+                            ),
+                    )
+                    .child(
+                        Button::new("selection-strip")
+                            .icon(IconName::Eraser)
+                            .label("Remove metadata")
+                            .ghost()
+                            .on_dark(cx)
+                            .disabled(strippable.is_empty())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.start_job(strippable.clone(), Job::StripMetadata, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("selection-album")
+                            .icon(IconName::Images)
+                            .label("Add to album")
+                            .ghost()
+                            .on_dark(cx)
+                            .dropdown_menu_with_anchor(
+                                Anchor::TopRight,
+                                move |menu, window, cx| {
+                                    album_items(menu, &album_view, &album_paths, window, cx)
+                                },
+                            ),
+                    )
+                    .child(
+                        Button::new("selection-pick")
+                            .icon(IconName::Check)
+                            .label("Pick")
+                            .ghost()
+                            .on_dark(cx)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.mark_selection(|m| m.flag = Flag::Pick, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("selection-reject")
+                            .icon(IconName::X)
+                            .label("Reject")
+                            .ghost()
+                            .on_dark(cx)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.mark_selection(|m| m.flag = Flag::Reject, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("selection-rating")
+                            .icon(IconName::Star)
+                            .label("Rating")
+                            .ghost()
+                            .on_dark(cx)
+                            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, _| {
+                                (0..=5u8).fold(menu, |menu, stars| {
+                                    menu.item(app_item(
+                                        stars_label(stars),
+                                        &rating_view,
+                                        window,
+                                        move |this, _, cx| {
+                                            this.mark_selection(move |m| m.stars = stars, cx)
+                                        },
+                                    ))
+                                })
+                            }),
+                    )
+                    .child(
+                        Button::new("selection-recycle")
+                            .icon(IconName::Trash)
+                            .label("Recycle Bin")
+                            .ghost()
+                            .on_dark(cx)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.prompt_recycle(this.selected_paths(), window, cx)
+                            })),
+                    )
+            };
             div()
-                .h(px(40.0))
+                .relative()
                 .flex_shrink_0()
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .px(px(10.0))
-                .bg(rgba(BAR_TINT))
-                .border_b(px(1.0))
-                .border_color(rgb(0x27272a))
-                .child(
-                    Button::new("selection-clear")
-                        .icon(IconName::X)
-                        .tooltip("Clear selection (Esc)")
-                        .ghost()
-                        .on_dark(cx)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.selected.clear();
-                            this.select_anchor = None;
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    div()
-                        .text_color(rgb(0xe4e4e7))
-                        .text_size(px(13.0))
-                        .child(format!("{count} selected")),
-                )
-                .child(div().flex_1())
-                .child(
-                    Button::new("selection-convert")
-                        .label("Convert to")
-                        .ghost()
-                        .on_dark(cx)
-                        .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
-                            convert_items(menu, &convert_view, &paths, window, cx)
-                        }),
-                )
-                .child(
-                    Button::new("selection-strip")
-                        .icon(IconName::Eraser)
-                        .label("Remove metadata")
-                        .ghost()
-                        .on_dark(cx)
-                        .disabled(strippable.is_empty())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.start_job(strippable.clone(), Job::StripMetadata, cx)
-                        })),
-                )
-                .child(
-                    Button::new("selection-album")
-                        .icon(IconName::Images)
-                        .label("Add to album")
-                        .ghost()
-                        .on_dark(cx)
-                        .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
-                            album_items(menu, &album_view, &album_paths, window, cx)
-                        }),
-                )
-                .child(
-                    Button::new("selection-pick")
-                        .icon(IconName::Check)
-                        .label("Pick")
-                        .ghost()
-                        .on_dark(cx)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.mark_selection(|m| m.flag = Flag::Pick, cx)
-                        })),
-                )
-                .child(
-                    Button::new("selection-reject")
-                        .icon(IconName::X)
-                        .label("Reject")
-                        .ghost()
-                        .on_dark(cx)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.mark_selection(|m| m.flag = Flag::Reject, cx)
-                        })),
-                )
-                .child(
-                    Button::new("selection-rating")
-                        .icon(IconName::Star)
-                        .label("Rating")
-                        .ghost()
-                        .on_dark(cx)
-                        .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, _| {
-                            (0..=5u8).fold(menu, |menu, stars| {
-                                menu.item(app_item(
-                                    stars_label(stars),
-                                    &rating_view,
-                                    window,
-                                    move |this, _, cx| {
-                                        this.mark_selection(move |m| m.stars = stars, cx)
-                                    },
-                                ))
-                            })
-                        }),
-                )
-                .child(
-                    Button::new("selection-recycle")
-                        .icon(IconName::Trash)
-                        .label("Recycle Bin")
-                        .ghost()
-                        .on_dark(cx)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.prompt_recycle(this.selected_paths(), window, cx)
-                        })),
-                )
+                .h(px(40.0 * selection_open))
+                .overflow_hidden()
+                .child(bar.absolute().left_0().right_0().bottom_0())
         });
         let mut root = div()
             .id("gallery-root")
@@ -828,13 +851,33 @@ impl PixoraApp {
                 }),
             )
             .on_drop(cx.listener(|this, _: &SidebarResize, _, _| this.save_settings()));
+        self.sidebar_reveal.set(self.settings.sidebar);
+        let sidebar_open = self.sidebar_reveal.sample(window, cx);
         let body = div().flex_1().min_h_0().flex();
-        let body = if self.settings.sidebar {
-            body.child(self.render_sidebar(window, cx))
+        let body = if sidebar_open > 0.0 {
+            let width = self.settings.sidebar_width.clamp(SIDEBAR_MIN, SIDEBAR_MAX);
+            body.child(
+                div()
+                    .relative()
+                    .flex_shrink_0()
+                    .h_full()
+                    .w(px(width * sidebar_open))
+                    .overflow_hidden()
+                    .child(self.render_sidebar(window, cx).absolute().top_0().right_0()),
+            )
         } else {
             body
         };
-        root = root.child(body.child(div().flex_1().min_w_0().h_full().child(content)));
+        root = root.child(
+            body.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .overflow_hidden()
+                    .child(content),
+            ),
+        );
         div().size_full().child(root)
     }
 

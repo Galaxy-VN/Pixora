@@ -340,6 +340,16 @@ pub(crate) trait ManagedTooltipExt:
         show_delay: Option<Duration>,
         build_tooltip: impl Fn(&mut Window, &mut App) -> AnyView + 'static,
     ) -> Self {
+        self.managed_tooltip_with_hover(preferred_placement, show_delay, None, build_tooltip)
+    }
+
+    fn managed_tooltip_with_hover(
+        self,
+        preferred_placement: Option<Placement>,
+        show_delay: Option<Duration>,
+        on_hover: Option<Rc<dyn Fn(&bool, &mut Window, &mut App)>>,
+        build_tooltip: impl Fn(&mut Window, &mut App) -> AnyView + 'static,
+    ) -> Self {
         let build_tooltip = Rc::new(build_tooltip);
         let trigger = Rc::new(RefCell::new(TooltipTrigger::default()));
         let trigger_writer = trigger.clone();
@@ -361,6 +371,9 @@ pub(crate) trait ManagedTooltipExt:
         .on_hover({
             let trigger = trigger.clone();
             move |hovered, window, cx| {
+                if let Some(on_hover) = &on_hover {
+                    on_hover(hovered, window, cx);
+                }
                 let trigger = trigger.borrow();
                 let Some(id) = trigger.id.as_ref() else {
                     return;

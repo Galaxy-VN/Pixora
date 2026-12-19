@@ -26,6 +26,7 @@ use crate::editor::EditSession;
 use crate::gallery::ThumbSize;
 use crate::info::{PhotoInfo, read_info};
 use crate::marks::{Flag, Mark, Marks, store_path};
+use crate::motion::Reveal;
 use crate::scan::{SortKey, is_image, is_video, recycle_file, scan_folder, sort_images};
 use crate::settings::{self, Channel, Settings};
 use crate::thumbs::{Frames, decode_thumbnail, read_dimensions};
@@ -232,6 +233,12 @@ pub struct PixoraApp {
     pub(super) tree_open: HashSet<PathBuf>,
     pub(super) tree_children: HashMap<PathBuf, Vec<PathBuf>>,
     pub(super) sidebar_closed: HashSet<&'static str>,
+    /// Slide values (0 closed, 1 open) for the panels that open and close.
+    pub(super) sidebar_reveal: Reveal,
+    pub(super) selection_reveal: Reveal,
+    pub(super) info_reveal: Reveal,
+    pub(super) tracks_reveal: Reveal,
+    pub(super) trim_reveal: Reveal,
     pub(super) facets: Option<Facets>,
     pub(super) subdirs: Vec<PathBuf>,
     pub(super) images: Vec<PathBuf>,
@@ -426,6 +433,11 @@ impl PixoraApp {
             tree_open: HashSet::new(),
             tree_children: HashMap::new(),
             sidebar_closed: HashSet::new(),
+            sidebar_reveal: Reveal::new(false),
+            selection_reveal: Reveal::new(false),
+            info_reveal: Reveal::new(false),
+            tracks_reveal: Reveal::new(false),
+            trim_reveal: Reveal::new(false),
             facets: None,
             subdirs: Vec::new(),
             images: Vec::new(),
@@ -502,6 +514,7 @@ impl PixoraApp {
             update_task: None,
             install_task: None,
         };
+        app.sidebar_reveal = Reveal::new(app.settings.sidebar);
 
         if let Some(path) = start {
             let path = path.canonicalize().unwrap_or(path);

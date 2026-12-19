@@ -138,6 +138,17 @@ pub(crate) enum IconSource {
     Data(Arc<[u8]>),
 }
 
+impl IconSource {
+    /// Whether both draw the same icon (same path, or the same shared bytes).
+    pub(crate) fn same(&self, other: &IconSource) -> bool {
+        match (self, other) {
+            (Self::Path(a), Self::Path(b)) => a == b,
+            (Self::Data(a), Self::Data(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
 #[derive(Clone, IntoElement)]
 pub struct Icon {
     style: StyleRefinement,

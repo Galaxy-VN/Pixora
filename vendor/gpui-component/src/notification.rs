@@ -28,7 +28,9 @@ use crate::{
 };
 
 const NOTIFICATION_TRANSITION_DURATION: Duration = Duration::from_millis(220);
-const NOTIFICATION_EXIT_DURATION: Duration = Duration::from_millis(160);
+const NOTIFICATION_EXIT_DURATION: Duration = Duration::from_millis(180);
+// Distance a side-anchored toast travels while fading in.
+const NOTIFICATION_SLIDE_IN: Pixels = px(32.);
 // A short rise: a long slide over the photo grid makes the half-faded card show what is behind it.
 const NOTIFICATION_TRANSITION_OFFSET: Pixels = px(16.);
 const DEFAULT_NOTIFICATION_WIDTH: Pixels = px(382.);
@@ -436,6 +438,14 @@ impl Render for Notification {
         };
         let has_icon = icon.is_some();
         let placement = self.placement.unwrap_or(cx.theme().notification.placement);
+        // +1 slides toward the right edge, -1 toward the left, 0 keeps the vertical rise for centred anchors.
+        let side = match placement {
+            Anchor::TopRight | Anchor::BottomRight | Anchor::RightCenter => 1.,
+            Anchor::TopLeft | Anchor::BottomLeft | Anchor::LeftCenter => -1.,
+            _ => 0.,
+        };
+        // Far enough to leave the window from any margin.
+        let exit_distance = cx.theme().notification.width + px(64.);
 
         // A toast restyled with a text colour (a dark card) needs a close icon in that colour too.
         let close_variant = self.style.text.color.map(|color| {
@@ -522,9 +532,25 @@ impl Render for Notification {
                 } else {
                     NOTIFICATION_TRANSITION_DURATION
                 })
-                .with_easing(cubic_bezier(0.25, 0.1, 0.25, 1.)),
+                .with_easing(if closing {
+                    cubic_bezier(0.4, 0.0, 1.0, 1.0)
+                } else {
+                    cubic_bezier(0.25, 0.1, 0.25, 1.)
+                }),
                 move |this, delta| {
-                    if closing {
+                    if side != 0. {
+                        if closing {
+                            let opacity = 1. - delta * delta;
+                            this.left(exit_distance * (delta * side))
+                                .opacity(opacity)
+                                .shadow(toast_shadow(opacity.powi(3)))
+                        } else {
+                            let opacity = delta;
+                            this.left(NOTIFICATION_SLIDE_IN * ((1. - delta) * side))
+                                .opacity(opacity)
+                                .shadow(toast_shadow(opacity.powi(3)))
+                        }
+                    } else if closing {
                         let opacity = 1. - delta;
                         let that = this.opacity(opacity).shadow(toast_shadow(opacity.powi(3)));
                         let y_offset = match placement {

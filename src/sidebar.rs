@@ -399,14 +399,7 @@ impl PixoraApp {
                             cx.stop_propagation();
                             this.toggle_tree(caret_dir.clone(), cx);
                         }))
-                        .child(
-                            Icon::new(if expanded {
-                                IconName::ChevronDown
-                            } else {
-                                IconName::ChevronRight
-                            })
-                            .size(px(12.0)),
-                        )
+                        .child(crate::motion::chevron(expanded, px(12.0)))
                         .into_any_element()
                 };
                 tree_elements.push(
@@ -604,14 +597,7 @@ impl PixoraApp {
                         }
                         cx.notify();
                     }))
-                    .child(
-                        Icon::new(if open {
-                            IconName::ChevronDown
-                        } else {
-                            IconName::ChevronRight
-                        })
-                        .size(px(12.0)),
-                    )
+                    .child(crate::motion::chevron(open, px(12.0)))
                     .child(title.to_owned()),
             );
         let header = match trailing {

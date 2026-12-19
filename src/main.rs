@@ -10,6 +10,7 @@ mod gallery;
 mod info;
 mod marks;
 mod metadata;
+mod motion;
 mod raw;
 #[cfg(windows)]
 mod register;
@@ -149,6 +150,8 @@ fn main() {
 
     gpui_kit::application().with_assets(AllAssets).run(|cx| {
         gpui_kit::init(cx);
+        // Windows "Animation effects" off (Settings → Accessibility → Visual effects) turns Pixora's motion off too.
+        cx.set_reduce_motion(!client_area_animation());
         // The window is Acrylic-blurred; the Root surface must not paint over it.
         // shortcut: a light/dark system theme switch reloads the opaque theme colour, restart restores it.
         gpui_kit::component::Theme::update(cx, |theme| {
@@ -227,6 +230,19 @@ fn attach_console() {
             windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS,
         );
     }
+}
+
+/// shortcut: read once at startup; changing the Windows setting applies after a restart.
+fn client_area_animation() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+    };
+    let mut enabled: i32 = 1;
+    // SAFETY: SPI_GETCLIENTAREAANIMATION writes one BOOL through the pointer.
+    let ok = unsafe {
+        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut enabled).cast(), 0)
+    };
+    ok == 0 || enabled != 0 // a failed query keeps animations on
 }
 
 /// Explorer menu commands run without a window. Explorer starts one process per selected file;
