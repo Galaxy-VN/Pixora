@@ -40,7 +40,7 @@
 - **Culling**: pick (`P`), reject (`X`), and rate 1–5 stars, then move every rejected photo into a `_rejected` subfolder in one click. Ctrl+click, Shift+click, or Ctrl+A selects several photos for batch culling, conversion, metadata removal or recycling.
 - **Remove metadata**: writes a `name_clean.ext` copy without EXIF, GPS, XMP, IPTC or comments. JPEG, PNG and WebP keep their pixels unless an EXIF rotation has to be baked in.
 - **Set as desktop background**: right-click a photo (or use the viewer's **…** menu) to make it your wallpaper. Any supported format works, including WebP, HEIC and RAW, and EXIF rotation is applied.
-- **Video**: MP4, M4V, WebM, MKV and MOV play in the viewer with seek, frame step, volume, loop, and a button that saves the current frame as a PNG. A recording with several audio tracks (for example microphone and desktop audio) plays all of them together, and the **Audio tracks** button next to the volume slider sets each track's volume separately.
+- **Video**: MP4, M4V, WebM, MKV and MOV play in the viewer with seek, frame step, volume, loop, and a button that saves the current frame as a PNG. A recording with several audio tracks (for example microphone and desktop audio) plays all of them together, and the **Audio tracks** button next to the volume slider sets each track's volume separately. While a video is open, the toolbar, bottom controls, seek row and info panel hide after 3 seconds without input or when you click the picture, and the video grows to fill the viewer; move the mouse, scroll, press a key or click again to bring them back. The controls stay visible while trimming.
 - **Trim video**: pick a start and end (`[` and `]` set them at the playhead) and export a `name_trimmed.mp4` copy. Each audio track stays a separate track, or tick **Remove audio** to drop them. Progress shows in a toast.
 - **Windows integration**: shows up in *Open with* and *Default apps*, uses a translucent Acrylic window, and adds a **Pixora ▸** Explorer menu for converting photos or removing metadata without opening the app. It handles a whole selection at once, in one background process, with a single error summary if anything fails.
 - **Automatic updates**: Pixora checks GitHub Releases in the background, verifies the download against GitHub's SHA-256, and installs it in place on exit or from **Restart to update**. All-users installs ask for administrator approval before replacing the program.
@@ -85,7 +85,7 @@ Ratings, flags, albums, pinned/recent folders and settings are kept in `%LOCALAP
 | `[` / `]` | Video trim: set start / end at the playhead |
 | `1`–`5`, `` ` `` | Set star rating; `` ` `` clears it |
 
-You can also use the mouse wheel to zoom, drag to pan, and double-click to toggle 2× zoom.
+You can also use the mouse wheel to zoom, drag to pan, double-click to toggle 2× zoom, and click the picture to show or hide the video viewer's controls.
 
 In the gallery: `Ctrl+A` selects all visible photos, `Esc` clears the selection, `P` / `X` / `U` pick, reject or unflag the selection, `1`–`5` and `` ` `` rate it, and `Delete` recycles it.
 
