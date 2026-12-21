@@ -5,10 +5,11 @@
 
 use std::cmp::Ordering;
 use std::fs::{self, OpenOptions};
-use std::io;
+use std::io::{self, Read};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
@@ -25,7 +26,8 @@ use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE};
 use crate::settings::{Channel, Settings};
 
 const API: &str = "https://api.github.com/repos/Galaxy-VN/Pixora/releases";
-const CHECK_EVERY: Duration = Duration::from_secs(6 * 3600);
+pub(crate) const CHECK_EVERY: Duration = Duration::from_secs(3600);
+pub(crate) const RETRY_EVERY: Duration = Duration::from_secs(15 * 60);
 const LOCK_STALE: Duration = Duration::from_secs(15 * 60);
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// Inno Setup's per-user uninstall entry; the AppId comes from `installer/pixora.iss`.
@@ -115,7 +117,7 @@ pub struct Release {
     /// Tag without the leading `v`.
     pub version: String,
     url: String,
-    size: u64,
+    pub size: u64,
     sha256: String,
 }
 
@@ -125,6 +127,13 @@ pub enum Status {
     Ready(String),
     /// A verified download waits in `updates/`; installing it needs administrator approval.
     NeedsAdmin(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CheckOutcome {
+    Available(Release),
+    UpToDate,
+    Throttled(Duration),
 }
 
 fn asset_name(version: &str) -> String {
@@ -176,17 +185,28 @@ fn pick(json: &str, current: &Version, channel: Channel) -> Option<Release> {
         .map(|(_, release)| release)
 }
 
-/// Downloads `url`: to `out` when given (stdout is then empty), otherwise returns the body.
-fn fetch(url: &str, out: Option<&Path>) -> Result<Vec<u8>> {
+fn curl() -> Command {
     let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
     // shortcut: System32 curl.exe ignores the Windows proxy setting; move to WinHTTP if users behind a proxy report failed updates.
-    let mut curl = Command::new(PathBuf::from(root).join("System32").join("curl.exe"));
-    curl.args(["-fsSL", "--max-time", "900", "-H", "User-Agent: Pixora"]);
-    match out {
-        Some(out) => curl.arg("-o").arg(out),
-        None => curl.args(["-H", "Accept: application/vnd.github+json"]),
-    };
-    let output = curl.arg(url).creation_flags(CREATE_NO_WINDOW).output()?;
+    Command::new(PathBuf::from(root).join("System32").join("curl.exe"))
+}
+
+fn fetch_json(url: &str) -> Result<Vec<u8>> {
+    let output = curl()
+        .args([
+            "-fsSL",
+            "--max-time",
+            "60",
+            "--connect-timeout",
+            "15",
+            "-H",
+            "User-Agent: Pixora",
+            "-H",
+            "Accept: application/vnd.github+json",
+        ])
+        .arg(url)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()?;
     if !output.status.success() {
         return Err(anyhow!(
             "curl exit {}: {}",
@@ -195,6 +215,41 @@ fn fetch(url: &str, out: Option<&Path>) -> Result<Vec<u8>> {
         ));
     }
     Ok(output.stdout)
+}
+
+fn check_in(
+    dir: &Path,
+    settings: &Settings,
+    current: &Version,
+    throttle: bool,
+    fetcher: impl FnOnce(&str) -> Result<Vec<u8>>,
+) -> Result<CheckOutcome> {
+    let stamp = dir.join("last-check");
+    if throttle && let Some(age) = age(&stamp).filter(|age| *age < CHECK_EVERY) {
+        return Ok(CheckOutcome::Throttled(CHECK_EVERY.saturating_sub(age)));
+    }
+    let url = match settings.update_channel {
+        Channel::Stable => format!("{API}/latest"),
+        Channel::PreRelease => format!("{API}?per_page=20"),
+    };
+    let json = String::from_utf8(fetcher(&url)?)?;
+    serde_json::from_str::<Value>(&json)
+        .map_err(|error| anyhow!("invalid GitHub response: {error}"))?;
+    let release = pick(&json, current, settings.update_channel);
+    fs::create_dir_all(dir)?;
+    fs::write(&stamp, b"")?;
+    Ok(release.map_or(CheckOutcome::UpToDate, CheckOutcome::Available))
+}
+
+/// Checks GitHub Releases without downloading; `throttle` skips a recent successful check.
+pub fn check(settings: &Settings, throttle: bool) -> Result<CheckOutcome> {
+    check_in(
+        &updates_dir(),
+        settings,
+        &Version::current(),
+        throttle,
+        fetch_json,
+    )
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -278,6 +333,18 @@ pub fn pending(channel: Channel) -> Option<Pending> {
     let dir = updates_dir();
     let text = fs::read_to_string(dir.join("pending")).ok()?;
     parse_pending(&text, &dir, &Version::current(), channel)
+}
+
+/// An update already swapped in, or optionally a downloaded elevated update.
+pub fn installed_status(channel: Channel, include_pending: bool) -> Option<Status> {
+    if let Some(version) = ready_version() {
+        return Some(Status::Ready(version));
+    }
+    if include_pending {
+        pending(channel).map(|p| Status::NeedsAdmin(p.version))
+    } else {
+        None
+    }
 }
 
 /// Startup housekeeping, run on a background thread.
@@ -470,8 +537,61 @@ fn lock(path: &Path) -> io::Result<Option<Lock>> {
     Ok(None)
 }
 
-fn download(release: &Release, new: &Path) -> Result<()> {
-    fetch(&release.url, Some(new))?;
+fn download_file(url: &str, out: &Path, total: u64, progress: &AtomicU64) -> Result<()> {
+    let _ = fs::remove_file(out);
+    progress.store(0, AtomicOrdering::Relaxed);
+    let mut child = curl()
+        .args([
+            "-fsSL",
+            "--max-time",
+            "900",
+            "--connect-timeout",
+            "15",
+            "-H",
+            "User-Agent: Pixora",
+            "-o",
+        ])
+        .arg(out)
+        .arg(url)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| anyhow!("curl stderr unavailable"))?;
+    let stderr_reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = stderr.read_to_string(&mut text);
+        text
+    });
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if let Ok(meta) = fs::metadata(out) {
+            progress.store(meta.len().min(total), AtomicOrdering::Relaxed);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let stderr = stderr_reader.join().unwrap_or_default();
+    if !status.success() {
+        let _ = fs::remove_file(out);
+        return Err(anyhow!(
+            "curl exit {}: {}",
+            status.code().unwrap_or(-1),
+            stderr.trim()
+        ));
+    }
+    if total > 0 {
+        progress.store(total, AtomicOrdering::Relaxed);
+    }
+    Ok(())
+}
+
+fn download(release: &Release, new: &Path, progress: &AtomicU64) -> Result<()> {
+    download_file(&release.url, new, release.size, progress)?;
     let bytes = fs::read(new)?;
     if bytes.len() as u64 != release.size || sha256_hex(&bytes) != release.sha256 {
         return Err(anyhow!("download does not match GitHub's SHA-256"));
@@ -479,54 +599,37 @@ fn download(release: &Release, new: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Checks for a newer release and installs it. Runs on a background thread.
-pub fn run(settings: Settings, throttle: bool) -> Result<Option<Status>> {
-    // Another process may have installed it already, which holds even with updates off.
-    if let Some(version) = ready_version() {
-        return Ok(Some(Status::Ready(version)));
-    }
-    if !settings.auto_update {
-        return Ok(None);
-    }
+/// Downloads and stages/installs a newer release; `Ok(None)` means another process holds the lock.
+pub fn download_install(
+    release: &Release,
+    channel: Channel,
+    progress: &AtomicU64,
+) -> Result<Option<Status>> {
     let dir = updates_dir();
-    let staged = pending(settings.update_channel);
-    let stamp = dir.join("last-check");
-    // Every photo opened from Explorer is a new process; the API allows 60 requests an hour.
-    if throttle && age(&stamp).is_some_and(|age| age < CHECK_EVERY) {
-        return Ok(staged.map(|p| Status::NeedsAdmin(p.version)));
-    }
     fs::create_dir_all(&dir)?;
-    fs::write(&stamp, b"")?;
-
-    let url = match settings.update_channel {
-        Channel::Stable => format!("{API}/latest"),
-        Channel::PreRelease => format!("{API}?per_page=20"),
-    };
-    let json = String::from_utf8(fetch(&url, None)?)?;
-    let Some(release) = pick(&json, &Version::current(), settings.update_channel) else {
-        return Ok(staged.map(|p| Status::NeedsAdmin(p.version)));
-    };
-
+    progress.store(0, AtomicOrdering::Relaxed);
     let exe = std::env::current_exe()?;
     let probe = exe.with_file_name(".pixora-update-probe");
-    if OpenOptions::new()
+    let writable = OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .open(&probe)
-        .is_err()
-    {
+        .is_ok();
+    let _ = fs::remove_file(&probe);
+    if !writable {
+        let staged = pending(channel);
         if staged
             .as_ref()
             .is_some_and(|p| p.version == release.version)
         {
-            return Ok(Some(Status::NeedsAdmin(release.version)));
+            return Ok(Some(Status::NeedsAdmin(release.version.clone())));
         }
         let Some(_lock) = lock(&dir.join("lock"))? else {
             return Ok(None);
         };
         let new = dir.join(asset_name(&release.version));
-        if let Err(error) = download(&release, &new) {
+        if let Err(error) = download(release, &new, progress) {
             let _ = fs::remove_file(&new);
             return Err(error);
         }
@@ -537,21 +640,20 @@ pub fn run(settings: Settings, throttle: bool) -> Result<Option<Status>> {
         if let Some(old) = staged.as_ref().filter(|p| p.version != release.version) {
             let _ = fs::remove_file(&old.file);
         }
-        return Ok(Some(Status::NeedsAdmin(release.version)));
+        return Ok(Some(Status::NeedsAdmin(release.version.clone())));
     }
-    let _ = fs::remove_file(&probe);
 
     let Some(_lock) = lock(&dir.join("lock"))? else {
         return Ok(None);
     };
     let new = with_suffix(&exe, ".new");
-    let installed = download(&release, &new).and_then(|()| Ok(swap_in(&new, &exe)?));
+    let installed = download(release, &new, progress).and_then(|()| Ok(swap_in(&new, &exe)?));
     if installed.is_err() {
         let _ = fs::remove_file(&new);
     }
     installed?;
     let _ = fs::write(dir.join("ready"), &release.version);
-    Ok(Some(Status::Ready(release.version)))
+    Ok(Some(Status::Ready(release.version.clone())))
 }
 
 /// Starts the exe at its own path, which now holds the new version.
@@ -831,5 +933,56 @@ mod tests {
             fs::read(with_suffix(&exe, ".old")).expect("read old"),
             b"old"
         );
+    }
+
+    #[test]
+    fn failed_check_does_not_write_throttle_stamp() {
+        let temp = TempDir::new("check-fail");
+        let settings = Settings::default();
+        let current = version("0.9.0");
+        let result = check_in(&temp.0, &settings, &current, true, |_| {
+            Err(anyhow!("offline"))
+        });
+        assert!(result.is_err());
+        assert!(!temp.0.join("last-check").exists());
+
+        let json = item("v0.9.1", Some(digest()), true).to_string();
+        let outcome = check_in(&temp.0, &settings, &current, true, |_| {
+            Ok(json.clone().into_bytes())
+        })
+        .expect("retry after failed check");
+        let CheckOutcome::Available(release) = outcome else {
+            panic!("expected an available update");
+        };
+        assert_eq!(release.version, "0.9.1");
+    }
+
+    #[test]
+    fn successful_check_stamps_and_throttles() {
+        let temp = TempDir::new("check-throttle");
+        let settings = Settings::default();
+        let current = version("0.9.0");
+        let up_to_date = item("v0.9.0", Some(digest()), true).to_string();
+        let outcome = check_in(&temp.0, &settings, &current, true, |_| {
+            Ok(up_to_date.clone().into_bytes())
+        })
+        .expect("first check");
+        assert_eq!(outcome, CheckOutcome::UpToDate);
+        assert!(temp.0.join("last-check").exists());
+
+        let throttled = check_in(&temp.0, &settings, &current, true, |_| {
+            panic!("throttled check must not fetch")
+        })
+        .expect("throttled");
+        let CheckOutcome::Throttled(remaining) = throttled else {
+            panic!("expected throttle");
+        };
+        assert!(remaining > Duration::ZERO && remaining <= CHECK_EVERY);
+
+        let manual = check_in(&temp.0, &settings, &current, false, |_| {
+            Ok(up_to_date.clone().into_bytes())
+        })
+        .expect("manual check bypasses throttle");
+        assert_eq!(manual, CheckOutcome::UpToDate);
     }
 }

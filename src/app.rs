@@ -1,17 +1,17 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::progress::Progress;
+use gpui_kit::component::progress::{Progress, ProgressCircle};
 use gpui_kit::component::slider::{SliderEvent, SliderScale, SliderState};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{WindowExt, notification::Notification};
+use gpui_kit::component::{Disableable, WindowExt, notification::Notification};
 use gpui_kit::{
     App, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight, InteractiveElement,
     IntoElement, ParentElement, Pixels, Point, PromptLevel, Render, RenderImage,
@@ -30,7 +30,7 @@ use crate::motion::Reveal;
 use crate::scan::{SortKey, is_image, is_video, recycle_file, scan_folder, sort_images};
 use crate::settings::{self, Channel, Settings};
 use crate::thumbs::{Frames, decode_thumbnail, read_dimensions};
-use crate::update::Status;
+use crate::update::{CheckOutcome, Status};
 use crate::video_viewer::{TrimRange, VideoState};
 use crate::{MoveToRecycleBin, Refresh};
 use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
@@ -225,6 +225,61 @@ pub enum ThumbState {
     Failed,
 }
 
+#[derive(Clone, Debug)]
+pub(super) enum UpdateState {
+    Downloading {
+        version: String,
+        downloaded: Arc<AtomicU64>,
+        total: u64,
+    },
+    Ready(String),
+    NeedsAdmin(String),
+}
+
+impl UpdateState {
+    fn from_status(status: Status) -> Self {
+        match status {
+            Status::Ready(version) => Self::Ready(version),
+            Status::NeedsAdmin(version) => Self::NeedsAdmin(version),
+        }
+    }
+
+    fn version(&self) -> &str {
+        match self {
+            Self::Downloading { version, .. }
+            | Self::Ready(version)
+            | Self::NeedsAdmin(version) => version,
+        }
+    }
+
+    fn download_fraction(&self) -> Option<f32> {
+        let Self::Downloading {
+            downloaded, total, ..
+        } = self
+        else {
+            return None;
+        };
+        if *total == 0 {
+            return Some(0.0);
+        }
+        Some((downloaded.load(Ordering::Relaxed) as f32 / *total as f32).clamp(0.0, 1.0))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum UpdateNotice {
+    UpToDate(String),
+    Error(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UpdateTrigger {
+    Startup,
+    Automatic,
+    Manual,
+    Settings,
+}
+
 pub struct PixoraApp {
     pub(super) source: Option<Source>,
     pub(super) albums: Albums,
@@ -324,8 +379,11 @@ pub struct PixoraApp {
     pub(super) duplicate_progress: Option<(usize, usize)>,
     duplicate_task: Option<Task<()>>,
     pub(super) settings: Settings,
-    pub(super) update: Option<Status>,
+    pub(super) update: Option<UpdateState>,
+    pub(super) update_checking: bool,
+    pub(super) update_notice: Option<UpdateNotice>,
     update_task: Option<Task<()>>,
+    update_timer: Option<Task<()>>,
     install_task: Option<Task<()>>,
 }
 
@@ -535,7 +593,10 @@ impl PixoraApp {
             trim_task: None,
             settings: settings::load(),
             update: None,
+            update_checking: false,
+            update_notice: None,
             update_task: None,
+            update_timer: None,
             install_task: None,
         };
         app.sidebar_reveal = Reveal::new(app.settings.sidebar);
@@ -557,12 +618,12 @@ impl PixoraApp {
         }
 
         window.focus(&app.focus, cx);
-        app.start_update_check(true, cx);
+        app.start_update_check(UpdateTrigger::Startup, cx);
         let view = cx.entity().downgrade();
         window.on_window_should_close(cx, move |_, cx| {
             if view.upgrade().is_some_and(|v| {
                 let v = v.read(cx);
-                matches!(v.update, Some(Status::NeedsAdmin(_))) && v.install_task.is_none()
+                matches!(v.update, Some(UpdateState::NeedsAdmin(_))) && v.install_task.is_none()
             }) {
                 match crate::update::install_on_exit() {
                     Ok(pid) => {
@@ -1039,31 +1100,193 @@ impl PixoraApp {
         self.pending_notifications.push(note);
     }
 
-    /// Looks for a newer release on a background thread; `startup` also cleans up after a
-    /// previous update and honours the 6 h throttle.
-    fn start_update_check(&mut self, startup: bool, cx: &mut Context<Self>) {
+    /// Runs one update check/download flow. Startup and Automatic honour the throttle;
+    /// Manual and Settings bypass it. Manual works even when automatic updates are off.
+    fn start_update_check(&mut self, trigger: UpdateTrigger, cx: &mut Context<Self>) {
         if self.update_task.is_some() {
             return;
         }
+        if trigger != UpdateTrigger::Automatic {
+            self.update_timer = None;
+        }
+        if trigger == UpdateTrigger::Manual {
+            self.update_notice = None;
+        }
         let settings = self.settings.clone();
+        let startup = trigger == UpdateTrigger::Startup;
+        let check_network = matches!(trigger, UpdateTrigger::Manual | UpdateTrigger::Settings)
+            || settings.auto_update;
+        let throttle = matches!(trigger, UpdateTrigger::Startup | UpdateTrigger::Automatic);
+        self.update_checking = true;
+        cx.notify();
+
         self.update_task = Some(cx.spawn(async move |this, cx| {
-            let result = cx
+            let channel = settings.update_channel;
+            let include_pending = !(startup && !settings.auto_update);
+            let installed = cx
                 .background_spawn(async move {
                     if startup {
                         crate::update::clean_up();
                     }
-                    crate::update::run(settings, startup)
+                    crate::update::installed_status(channel, include_pending)
                 })
                 .await;
-            this.update(cx, |this, cx| {
-                this.update_task = None;
-                match result {
-                    Ok(Some(status)) => this.update = Some(status),
-                    Ok(None) => {}
-                    // A failed background check stays silent; the next start tries again.
-                    Err(error) => eprintln!("update: {error:#}"),
+            if let Some(status) = installed {
+                this.update(cx, |this, cx| {
+                    this.update = Some(UpdateState::from_status(status));
+                    this.update_checking = false;
+                    this.update_task = None;
+                    this.update_timer = None;
+                    cx.notify();
+                })
+                .ok();
+                return;
+            }
+            if !check_network {
+                this.update(cx, |this, cx| {
+                    this.update_checking = false;
+                    this.update_task = None;
+                    cx.notify();
+                })
+                .ok();
+                return;
+            }
+
+            let check_settings = settings.clone();
+            let result = cx
+                .background_spawn(async move { crate::update::check(&check_settings, throttle) })
+                .await;
+            match result {
+                Ok(CheckOutcome::Available(release)) => {
+                    let downloaded = Arc::new(AtomicU64::new(0));
+                    let total = release.size;
+                    let version = release.version.clone();
+                    let shown = this.update(cx, |this, cx| {
+                        this.update = Some(UpdateState::Downloading {
+                            version,
+                            downloaded: downloaded.clone(),
+                            total,
+                        });
+                        this.update_notice = None;
+                        this.update_checking = false;
+                        cx.notify();
+                    });
+                    if shown.is_err() {
+                        return;
+                    }
+
+                    let done = Arc::new(AtomicBool::new(false));
+                    let download = {
+                        let downloaded = downloaded.clone();
+                        let done = done.clone();
+                        let channel = settings.update_channel;
+                        cx.background_spawn(async move {
+                            let result =
+                                crate::update::download_install(&release, channel, &downloaded);
+                            done.store(true, Ordering::Release);
+                            result
+                        })
+                    };
+                    while !done.load(Ordering::Acquire) {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(100))
+                            .await;
+                        if this.update(cx, |_, cx| cx.notify()).is_err() {
+                            return;
+                        }
+                    }
+                    let result = download.await;
+                    this.update(cx, |this, cx| {
+                        this.update_task = None;
+                        this.update_checking = false;
+                        let delay = match result {
+                            Ok(Some(status)) => {
+                                this.update = Some(UpdateState::from_status(status));
+                                this.update_notice = None;
+                                None
+                            }
+                            Ok(None) => {
+                                this.update = None;
+                                this.update_notice = Some(UpdateNotice::Error(
+                                    "Another Pixora window is downloading the update. Try again shortly."
+                                        .into(),
+                                ));
+                                Some(crate::update::RETRY_EVERY)
+                            }
+                            Err(error) => {
+                                this.update = None;
+                                let message = format!(
+                                    "Could not download the update: {}",
+                                    short_error(&format!("{error:#}"))
+                                );
+                                this.update_notice = Some(UpdateNotice::Error(message.clone()));
+                                this.notify(Notification::error(message));
+                                Some(crate::update::RETRY_EVERY)
+                            }
+                        };
+                        if let Some(delay) = delay
+                            && this.settings.auto_update
+                        {
+                            this.schedule_update_timer(delay, cx);
+                        }
+                        cx.notify();
+                    })
+                    .ok();
                 }
-                cx.notify();
+                Ok(CheckOutcome::UpToDate) => {
+                    this.update(cx, |this, cx| {
+                        this.update_task = None;
+                        this.update_checking = false;
+                        this.update = None;
+                        this.update_notice = Some(UpdateNotice::UpToDate(
+                            env!("CARGO_PKG_VERSION").into(),
+                        ));
+                        if this.settings.auto_update {
+                            this.schedule_update_timer(crate::update::CHECK_EVERY, cx);
+                        }
+                        cx.notify();
+                    })
+                    .ok();
+                }
+                Ok(CheckOutcome::Throttled(remaining)) => {
+                    this.update(cx, |this, cx| {
+                        this.update_task = None;
+                        this.update_checking = false;
+                        if this.settings.auto_update {
+                            this.schedule_update_timer(remaining, cx);
+                        }
+                        cx.notify();
+                    })
+                    .ok();
+                }
+                Err(error) => {
+                    this.update(cx, |this, cx| {
+                        this.update_task = None;
+                        this.update_checking = false;
+                        this.update_notice = Some(UpdateNotice::Error(format!(
+                            "Could not check for updates: {}",
+                            short_error(&format!("{error:#}"))
+                        )));
+                        if this.settings.auto_update {
+                            this.schedule_update_timer(crate::update::RETRY_EVERY, cx);
+                        }
+                        cx.notify();
+                    })
+                    .ok();
+                }
+            }
+        }));
+    }
+
+    fn schedule_update_timer(&mut self, delay: Duration, cx: &mut Context<Self>) {
+        self.update_timer = None;
+        self.update_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            this.update(cx, |this, cx| {
+                this.update_timer = None;
+                if this.settings.auto_update && this.update.is_none() {
+                    this.start_update_check(UpdateTrigger::Automatic, cx);
+                }
             })
             .ok();
         }));
@@ -1081,9 +1304,11 @@ impl PixoraApp {
     fn set_auto_update(&mut self, on: bool, cx: &mut Context<Self>) {
         self.settings.auto_update = on;
         self.save_settings();
+        self.update_timer = None;
+        self.update_notice = None;
         if on {
-            self.start_update_check(false, cx);
-        } else if matches!(self.update, Some(Status::NeedsAdmin(_))) {
+            self.start_update_check(UpdateTrigger::Settings, cx);
+        } else if matches!(self.update, Some(UpdateState::NeedsAdmin(_))) {
             // `Ready` stays: that swap already happened.
             self.update = None;
         }
@@ -1091,16 +1316,21 @@ impl PixoraApp {
     }
 
     fn set_update_channel(&mut self, channel: Channel, cx: &mut Context<Self>) {
-        if self.settings.update_channel == channel {
+        if self.settings.update_channel == channel
+            || self.update_checking
+            || matches!(self.update, Some(UpdateState::Downloading { .. }))
+        {
             return;
         }
         self.settings.update_channel = channel;
         self.save_settings();
-        if matches!(self.update, Some(Status::NeedsAdmin(_))) {
+        self.update_notice = None;
+        if matches!(self.update, Some(UpdateState::NeedsAdmin(_))) {
             self.update = None;
         }
         if self.settings.auto_update {
-            self.start_update_check(false, cx);
+            self.update_timer = None;
+            self.start_update_check(UpdateTrigger::Settings, cx);
         }
         cx.notify();
     }
@@ -1110,8 +1340,17 @@ impl PixoraApp {
         const CHANNEL_HINT: &str = "Pre-release also installs alpha, beta and rc builds.";
         let view = cx.entity();
         window.open_dialog(cx, move |dialog, _, cx| {
-            let settings = view.read(cx).settings.clone();
+            let (settings, busy, status) = {
+                let app = view.read(cx);
+                (
+                    app.settings.clone(),
+                    app.update_checking
+                        || matches!(app.update, Some(UpdateState::Downloading { .. })),
+                    app.update_status_text(),
+                )
+            };
             let toggle = view.clone();
+            let check = view.clone();
             let text = rgb(0xe4e4e7);
             let muted = rgb(0xa1a1aa);
             let enabled = settings.auto_update;
@@ -1134,14 +1373,14 @@ impl PixoraApp {
                     })
                     .child(label)
                     .on_click(move |_, window, cx| {
-                        if enabled {
+                        if enabled && !busy {
                             pick.update(cx, |this, cx| this.set_update_channel(channel, cx));
                             window.refresh();
                         }
                     })
             };
             // A setting row: label with a small subtitle on the left, the control on the right.
-            let row = |label: &'static str, hint: &'static str, control: gpui_kit::AnyElement| {
+            let row = |label: &'static str, hint: String, control: gpui_kit::AnyElement| {
                 div()
                     .flex()
                     .items_center()
@@ -1165,7 +1404,7 @@ impl PixoraApp {
                 .gap(px(12.0))
                 .child(row(
                     "Update automatically",
-                    AUTO_HINT,
+                    AUTO_HINT.into(),
                     Switch::new("auto-update")
                         .accessibility_label("Update automatically")
                         .checked(settings.auto_update)
@@ -1179,25 +1418,35 @@ impl PixoraApp {
                 .child(divider())
                 .child(row(
                     "Update channel",
-                    CHANNEL_HINT,
+                    CHANNEL_HINT.into(),
                     div()
                         .flex()
                         .p(px(2.0))
                         .gap(px(2.0))
                         .rounded(px(8.0))
                         .bg(rgb(0x27272a))
-                        .opacity(if enabled { 1.0 } else { 0.5 })
+                        .opacity(if enabled && !busy { 1.0 } else { 0.5 })
                         .child(segment("channel-stable", "Stable", Channel::Stable))
                         .child(segment("channel-pre", "Pre-release", Channel::PreRelease))
                         .into_any_element(),
                 ))
                 .child(divider())
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(muted)
-                        .child(format!("Pixora {}", env!("CARGO_PKG_VERSION"))),
-                );
+                .child(row(
+                    "Updates",
+                    status,
+                    Button::new("check-updates")
+                        .label("Check for updates")
+                        .outline()
+                        .on_dark(cx)
+                        .loading(busy)
+                        .on_click(move |_, window, cx| {
+                            check.update(cx, |this, cx| {
+                                this.start_update_check(UpdateTrigger::Manual, cx);
+                            });
+                            window.refresh();
+                        })
+                        .into_any_element(),
+                ));
             let done = Button::new("settings-done")
                 .label("Done")
                 .ghost()
@@ -1269,10 +1518,58 @@ impl PixoraApp {
         cx.notify();
     }
 
+    fn update_status_text(&self) -> String {
+        if self.update_checking {
+            return "Checking for updates…".into();
+        }
+        if let Some(update) = &self.update {
+            return match update {
+                UpdateState::Downloading { version, .. } => {
+                    let percent =
+                        (update.download_fraction().unwrap_or(0.0) * 100.0).round() as u32;
+                    format!("Downloading Pixora {version}… {percent}%")
+                }
+                UpdateState::Ready(version) => {
+                    format!("Pixora {version} is ready. Restart to update.")
+                }
+                UpdateState::NeedsAdmin(version) => format!(
+                    "Pixora {version} is ready. Restart to update (administrator approval needed)."
+                ),
+            };
+        }
+        match &self.update_notice {
+            Some(UpdateNotice::UpToDate(version)) => format!("Pixora {version} is up to date."),
+            Some(UpdateNotice::Error(message)) => message.clone(),
+            None => format!("Pixora {}", env!("CARGO_PKG_VERSION")),
+        }
+    }
+
     /// "Restart to update" once a newer exe is in place or waits for administrator approval.
     pub(super) fn update_button(&self, cx: &mut Context<Self>) -> Option<Button> {
-        Some(match self.update.as_ref()? {
-            Status::Ready(_) => Button::new("update")
+        let state = self.update.as_ref()?;
+        Some(match state {
+            UpdateState::Downloading { total, .. } => {
+                let version = state.version();
+                let fraction = state.download_fraction().unwrap_or(0.0);
+                let ring = ProgressCircle::new("update-progress")
+                    .value(fraction * 100.0)
+                    .loading(*total == 0)
+                    .color(rgb(0x60a5fa))
+                    .accessibility_label(format!(
+                        "Downloading Pixora {version}: {:.0}%",
+                        fraction * 100.0
+                    ));
+                Button::new("update")
+                    .icon(ring)
+                    .label("Restart to update")
+                    .primary()
+                    .disabled(true)
+                    .tooltip(format!(
+                        "Downloading Pixora {version} — {:.0}%",
+                        fraction * 100.0
+                    ))
+            }
+            UpdateState::Ready(_) => Button::new("update")
                 .icon(IconName::RefreshCw)
                 .label("Restart to update")
                 .primary()
@@ -1289,7 +1586,7 @@ impl PixoraApp {
                         }
                     }
                 })),
-            Status::NeedsAdmin(_) => Button::new("update")
+            UpdateState::NeedsAdmin(_) => Button::new("update")
                 .icon(IconName::RefreshCw)
                 .label("Restart to update")
                 .primary()
