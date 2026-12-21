@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Sizable as _;
@@ -239,6 +239,17 @@ pub struct PixoraApp {
     pub(super) info_reveal: Reveal,
     pub(super) tracks_reveal: Reveal,
     pub(super) trim_reveal: Reveal,
+    /// Chrome visibility for the video viewer: target, animated openness and idle/click state.
+    pub(super) chrome_shown: bool,
+    pub(super) chrome_reveal: Reveal,
+    pub(super) chrome_activity_at: Instant,
+    pub(super) chrome_activity_gen: u64,
+    pub(super) chrome_idle_running: bool,
+    /// The zoom % box has keyboard focus; chrome must stay visible while typing.
+    pub(super) chrome_hold: bool,
+    pub(super) chrome_click_hide: Option<Task<()>>,
+    pub(super) chrome_click_at: Option<Point<Pixels>>,
+    pub(super) chrome_click_revealed: bool,
     pub(super) facets: Option<Facets>,
     pub(super) subdirs: Vec<PathBuf>,
     pub(super) images: Vec<PathBuf>,
@@ -367,8 +378,12 @@ impl PixoraApp {
             &seek_slider,
             window,
             |this, _, event: &SliderEvent, window, cx| match event {
-                SliderEvent::Change(value) => this.seek_fraction(value.start() / 1000.0),
+                SliderEvent::Change(value) => {
+                    this.chrome_activity(cx);
+                    this.seek_fraction(value.start() / 1000.0);
+                }
                 SliderEvent::Release(value) => {
+                    this.chrome_activity(cx);
                     this.seek_fraction(value.start() / 1000.0);
                     window.focus(&this.focus, cx);
                 }
@@ -438,6 +453,15 @@ impl PixoraApp {
             info_reveal: Reveal::new(false),
             tracks_reveal: Reveal::new(false),
             trim_reveal: Reveal::new(false),
+            chrome_shown: true,
+            chrome_reveal: Reveal::new(true),
+            chrome_activity_at: Instant::now(),
+            chrome_activity_gen: 0,
+            chrome_idle_running: false,
+            chrome_hold: false,
+            chrome_click_hide: None,
+            chrome_click_at: None,
+            chrome_click_revealed: false,
             facets: None,
             subdirs: Vec::new(),
             images: Vec::new(),
@@ -727,6 +751,7 @@ impl PixoraApp {
                 .into_owned();
         }
         self.reset_view();
+        self.reset_chrome();
         if self.show_info {
             self.load_info(cx);
         }
@@ -1387,6 +1412,7 @@ impl PixoraApp {
         self.viewer_cache
             .update(cx, |cache, cx| cache.clear(window, cx));
         window.focus(&self.focus, cx);
+        self.reset_chrome();
         cx.notify();
     }
 
@@ -1874,6 +1900,7 @@ impl PixoraApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.chrome_activity(cx);
         match self.screen {
             Screen::Viewer => {
                 if let Some(path) = self.current_path() {
@@ -1980,6 +2007,19 @@ impl Render for PixoraApp {
             .on_action(cx.listener(Self::on_move_to_recycle_bin))
             .on_action(cx.listener(Self::on_select_all))
             .on_action(cx.listener(Self::on_clear_selection))
+            .on_mouse_move(
+                cx.listener(|this, _: &gpui_kit::MouseMoveEvent, _, cx| this.chrome_activity(cx)),
+            )
+            .on_mouse_down(
+                gpui_kit::MouseButton::Left,
+                cx.listener(|this, _: &gpui_kit::MouseDownEvent, _, cx| this.chrome_activity(cx)),
+            )
+            .on_scroll(
+                cx.listener(|this, _: &gpui_kit::ScrollEvent, _, cx| this.chrome_activity(cx)),
+            )
+            .on_key_down(
+                cx.listener(|this, _: &gpui_kit::KeyDownEvent, _, cx| this.chrome_activity(cx)),
+            )
             .child(content)
     }
 }

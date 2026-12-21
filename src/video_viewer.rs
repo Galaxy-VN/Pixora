@@ -235,6 +235,7 @@ impl PixoraApp {
     }
 
     pub(super) fn set_video_volume(&mut self, volume: f32, cx: &mut Context<Self>) {
+        self.chrome_activity(cx);
         self.video_volume = f64::from(volume.clamp(0.0, 1.0));
         if let Some(video) = &self.video {
             video.player.set_volume(self.video_volume);
@@ -258,6 +259,7 @@ impl PixoraApp {
         change: impl FnOnce(&mut (f32, bool)),
         cx: &mut Context<Self>,
     ) {
+        self.chrome_activity(cx);
         if self.track_mix.len() <= track {
             self.track_mix.resize(track + 1, (1.0, false));
         }
@@ -292,6 +294,7 @@ impl PixoraApp {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.chrome_activity(cx);
         self.toggle_mute(cx);
     }
 
@@ -328,6 +331,7 @@ impl PixoraApp {
         if duration <= 0.0 {
             return;
         }
+        self.chrome_activity(cx);
         self.trim = Some(TrimRange {
             start: 0.0,
             end: duration,
@@ -355,6 +359,7 @@ impl PixoraApp {
 
     /// Sets one end of the clip to the playhead and moves the slider to match.
     fn mark_trim(&mut self, start_side: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.chrome_activity(cx);
         let (Some(trim), Some(video)) = (self.trim.as_mut(), self.video.as_ref()) else {
             return;
         };
@@ -396,6 +401,7 @@ impl PixoraApp {
             return;
         };
         let source = video.path.clone();
+        self.chrome_activity(cx);
         let stem = source.file_stem().unwrap_or_default().to_string_lossy();
         let dir = source.parent().unwrap_or_else(|| Path::new("."));
         let output = unique_path(dir, &format!("{stem}_trimmed"), "mp4");
@@ -742,6 +748,7 @@ impl PixoraApp {
                 .on_dark(cx)
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.trim = None;
+                    this.chrome_activity(cx);
                     window.focus(&this.focus, cx);
                     cx.notify();
                 })),

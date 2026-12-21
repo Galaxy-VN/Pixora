@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use super::app::{BAR_TINT, DarkButtonExt, PixoraApp, SURFACE_TINT, Screen};
 use super::gallery::{app_item, convert_submenu, path_items, strip_item, wallpaper_item};
@@ -22,17 +23,159 @@ use gpui_kit::{
     img, point, px, relative, rgb, rgba, size,
 };
 
-/// A 44 px bottom row clipped to `open` of its height, sliding up from behind the row below it.
-fn revealed_row(open: f32, row: Div) -> Div {
+const ROW_HEIGHT: f32 = 44.0;
+const SEEK_ROW_HEIGHT: f32 = 36.0;
+const INFO_PANEL_WIDTH: f32 = 300.0;
+/// Idle time before a video's chrome hides itself.
+const CHROME_IDLE: Duration = Duration::from_millis(3000);
+/// Wait after a single click on the picture before hiding chrome; a second click cancels it.
+const CLICK_HIDE_DELAY: Duration = Duration::from_millis(220);
+/// Press and release within this many pixels are a click, not a pan drag.
+const CLICK_SLOP: f32 = 4.0;
+
+/// A row of `height` px clipped to `open` of its height. `anchor_bottom` slides the inner row
+/// upward (top toolbar collapsing up); otherwise the inner row is anchored to the top and slides
+/// down (bottom rows).
+fn revealed_row(open: f32, height: f32, anchor_bottom: bool, row: Div) -> Div {
+    let row = row.absolute().left_0().right_0().h(px(height));
+    let row = if anchor_bottom {
+        row.bottom_0()
+    } else {
+        row.top_0()
+    };
     div()
         .relative()
         .flex_shrink_0()
-        .h(px(44.0 * open))
+        .h(px(height * open.clamp(0.0, 1.0)))
         .overflow_hidden()
-        .child(row.absolute().left_0().right_0().top_0())
+        .child(row)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ChromeHeights {
+    top: f32,
+    strip: f32,
+    seek: f32,
+    tracks: f32,
+    trim: f32,
+}
+
+impl ChromeHeights {
+    fn total(self) -> f32 {
+        self.top + self.strip + self.seek + self.tracks + self.trim
+    }
+}
+
+fn chrome_heights(
+    chrome_open: f32,
+    tracks_open: f32,
+    trim_open: f32,
+    is_video: bool,
+    fullscreen: bool,
+) -> ChromeHeights {
+    if fullscreen {
+        return ChromeHeights {
+            top: 0.0,
+            strip: 0.0,
+            seek: 0.0,
+            tracks: 0.0,
+            trim: 0.0,
+        };
+    }
+    let open = chrome_open.clamp(0.0, 1.0);
+    ChromeHeights {
+        top: ROW_HEIGHT * open,
+        strip: ROW_HEIGHT * open,
+        seek: if is_video {
+            SEEK_ROW_HEIGHT * open
+        } else {
+            0.0
+        },
+        tracks: if is_video {
+            ROW_HEIGHT * open * tracks_open.clamp(0.0, 1.0)
+        } else {
+            0.0
+        },
+        trim: if is_video {
+            ROW_HEIGHT * open * trim_open.clamp(0.0, 1.0)
+        } else {
+            0.0
+        },
+    }
+}
+
+fn within_click_slop(from: Point<Pixels>, to: Point<Pixels>) -> bool {
+    (f32::from(to.x) - f32::from(from.x)).abs() <= CLICK_SLOP
+        && (f32::from(to.y) - f32::from(from.y)).abs() <= CLICK_SLOP
 }
 
 impl PixoraApp {
+    fn chrome_can_hide(&self) -> bool {
+        matches!(self.screen, Screen::Viewer)
+            && !self.fullscreen
+            && self.trim.is_none()
+            && !self.chrome_hold
+            && self
+                .images
+                .get(self.current)
+                .is_some_and(|path| is_video(path))
+    }
+
+    /// Records activity in the video viewer: resets the idle countdown and reveals hidden chrome.
+    pub(super) fn chrome_activity(&mut self, cx: &mut Context<Self>) {
+        if !self.chrome_can_hide() {
+            return;
+        }
+        self.chrome_activity_at = Instant::now();
+        self.chrome_activity_gen = self.chrome_activity_gen.wrapping_add(1);
+        self.chrome_click_hide = None; // dropping the Task cancels a pending click-hide
+        if !self.chrome_shown {
+            self.chrome_shown = true;
+            cx.notify();
+        }
+    }
+
+    /// Viewer entry/navigation/fullscreen toggle/leaving trim: show chrome with a fresh countdown.
+    pub(super) fn reset_chrome(&mut self) {
+        self.chrome_shown = true;
+        self.chrome_activity_at = Instant::now();
+        self.chrome_activity_gen = self.chrome_activity_gen.wrapping_add(1);
+        self.chrome_click_hide = None;
+        self.chrome_click_at = None;
+        self.chrome_click_revealed = false;
+    }
+
+    /// One detached watcher hides chrome after CHROME_IDLE without activity.
+    fn arm_chrome_idle(&mut self, cx: &mut Context<Self>) {
+        if self.chrome_idle_running || !self.chrome_shown || !self.chrome_can_hide() {
+            return;
+        }
+        self.chrome_idle_running = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                let wait = this.update(cx, |this, _| {
+                    (this.chrome_idle_running && this.chrome_shown && this.chrome_can_hide())
+                        .then(|| CHROME_IDLE.saturating_sub(this.chrome_activity_at.elapsed()))
+                });
+                let Ok(Some(remaining)) = wait else { break };
+                if remaining.is_zero() {
+                    this.update(cx, |this, cx| {
+                        if this.chrome_shown && this.chrome_can_hide() {
+                            this.chrome_shown = false;
+                            cx.notify();
+                        }
+                    })
+                    .ok();
+                    break;
+                }
+                cx.background_executor().timer(remaining).await;
+            }
+            this.update(cx, |this, _| this.chrome_idle_running = false)
+                .ok();
+        })
+        .detach();
+    }
+
     pub(crate) fn render_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let path = self.current_path();
         let name = path
@@ -58,7 +201,42 @@ impl PixoraApp {
 
         let mut root = div().size_full().flex().flex_col().bg(rgba(SURFACE_TINT));
 
-        if !self.fullscreen {
+        let typing_zoom = self.zoom_input.read(cx).focus_handle(cx).is_focused(window);
+        let was_held = self.chrome_hold;
+        self.chrome_hold = typing_zoom;
+        if was_held && !typing_zoom {
+            // Blurring the zoom % box restarts the idle countdown.
+            self.chrome_activity_at = Instant::now();
+        }
+        let chrome_mode = is_video_path && !self.fullscreen && self.trim.is_none();
+        let chrome_target = !chrome_mode || self.chrome_shown;
+        self.chrome_reveal.set(chrome_target);
+        let chrome_open = self.chrome_reveal.sample(window, cx);
+        let viewport = window.viewport_size();
+        let tracks_row = is_video_path
+            && self.show_tracks
+            && self
+                .video
+                .as_ref()
+                .is_some_and(|video| video.status.audio_tracks >= 2);
+        self.info_reveal.set(self.show_info && chrome_target);
+        let info_open = self.info_reveal.sample(window, cx);
+        self.tracks_reveal.set(tracks_row);
+        self.trim_reveal.set(self.trim.is_some());
+        let tracks_open = self.tracks_reveal.sample(window, cx);
+        let trim_open = self.trim_reveal.sample(window, cx);
+        let heights = chrome_heights(
+            chrome_open,
+            tracks_open,
+            trim_open,
+            is_video_path,
+            self.fullscreen,
+        );
+        let info_width = INFO_PANEL_WIDTH * info_open;
+        let chrome_height = heights.total();
+        self.arm_chrome_idle(cx);
+
+        if heights.top > 0.0 {
             let mut toolbar = div()
                 .h(px(44.0))
                 .flex_shrink_0()
@@ -171,30 +349,9 @@ impl PixoraApp {
                             .menu("Move to Recycle Bin…", Box::new(MoveToRecycleBin))
                     }),
             );
-            root = root.child(toolbar);
+            root = root.child(revealed_row(chrome_open, ROW_HEIGHT, true, toolbar));
         }
 
-        let viewport = window.viewport_size();
-        let tracks_row = is_video_path
-            && self.show_tracks
-            && self
-                .video
-                .as_ref()
-                .is_some_and(|video| video.status.audio_tracks >= 2);
-        self.info_reveal.set(self.show_info);
-        let info_open = self.info_reveal.sample(window, cx);
-        self.tracks_reveal.set(tracks_row);
-        self.trim_reveal.set(self.trim.is_some());
-        let tracks_open = self.tracks_reveal.sample(window, cx);
-        let trim_open = self.trim_reveal.sample(window, cx);
-        let info_width = if self.show_info { 300.0 } else { 0.0 };
-        let chrome_height = if self.fullscreen {
-            0.0
-        } else {
-            88.0 + if is_video_path { 36.0 } else { 0.0 }
-                + if self.trim.is_some() { 44.0 } else { 0.0 }
-                + if tracks_row { 44.0 } else { 0.0 }
-        };
         let area_size = size(
             px((f32::from(viewport.width) - info_width).max(1.0)),
             px((f32::from(viewport.height) - chrome_height).max(1.0)),
@@ -275,7 +432,7 @@ impl PixoraApp {
 
         // Wheel anchor: cursor offset from the area centre (the area sits below the toolbar,
         // left of the info panel).
-        let area_top = if self.fullscreen { 0.0 } else { 44.0 };
+        let area_top = heights.top;
         let half_width = f32::from(area_size.width) / 2.0;
         let half_height = f32::from(area_size.height) / 2.0;
         area = area.child(
@@ -287,6 +444,7 @@ impl PixoraApp {
                 .occlude()
                 .on_scroll(
                     cx.listener(move |this, event: &gpui_kit::ScrollEvent, _, cx| {
+                        this.chrome_activity(cx);
                         let delta = f32::from(event.delta.pixel_delta(px(16.0)).y);
                         let anchor = point(
                             event.position.x - px(half_width),
@@ -307,7 +465,12 @@ impl PixoraApp {
                     cx.listener(|this, event: &gpui_kit::MouseDownEvent, window, cx| {
                         // Leaves the % box (its Blur applies or reverts the typed text).
                         window.focus(&this.focus, cx);
+                        let eligible = this.chrome_can_hide();
+                        let revealed = eligible && !this.chrome_shown;
+                        this.chrome_activity(cx);
                         if event.click_count >= 2 {
+                            this.chrome_click_at = None;
+                            this.chrome_click_revealed = false;
                             this.zoom = match this.zoom {
                                 Some(_) => None,
                                 None if this.effective_zoom() < 1.0 => Some(1.0),
@@ -318,14 +481,27 @@ impl PixoraApp {
                             }
                             this.drag_from = None;
                             cx.notify();
-                        } else if this.zoom.is_some() {
-                            this.drag_from = Some(event.position);
-                            cx.notify();
+                        } else {
+                            if eligible {
+                                this.chrome_click_at = Some(event.position);
+                                this.chrome_click_revealed = revealed;
+                            }
+                            if this.zoom.is_some() {
+                                this.drag_from = Some(event.position);
+                                cx.notify();
+                            }
                         }
                     }),
                 )
                 .on_mouse_move(
                     cx.listener(|this, event: &gpui_kit::MouseMoveEvent, _, cx| {
+                        this.chrome_activity(cx);
+                        if let Some(start) = this.chrome_click_at
+                            && !within_click_slop(start, event.position)
+                        {
+                            this.chrome_click_at = None;
+                            this.chrome_click_revealed = false;
+                        }
                         if event.pressed_button == Some(MouseButton::Left)
                             && let Some(from) = this.drag_from
                         {
@@ -338,8 +514,31 @@ impl PixoraApp {
                 )
                 .on_mouse_up(
                     MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
+                    cx.listener(|this, event: &gpui_kit::MouseUpEvent, _, cx| {
                         this.drag_from = None;
+                        if let Some(start) = this.chrome_click_at.take() {
+                            let revealed = std::mem::take(&mut this.chrome_click_revealed);
+                            if !revealed
+                                && within_click_slop(start, event.position)
+                                && this.chrome_shown
+                                && this.chrome_can_hide()
+                            {
+                                let generation = this.chrome_activity_gen;
+                                this.chrome_click_hide = Some(cx.spawn(async move |this, cx| {
+                                    cx.background_executor().timer(CLICK_HIDE_DELAY).await;
+                                    this.update(cx, |this, cx| {
+                                        if this.chrome_activity_gen == generation
+                                            && this.chrome_shown
+                                            && this.chrome_can_hide()
+                                        {
+                                            this.chrome_shown = false;
+                                            cx.notify();
+                                        }
+                                    })
+                                    .ok();
+                                }));
+                            }
+                        }
                         cx.notify();
                     }),
                 ),
@@ -350,7 +549,7 @@ impl PixoraApp {
                 div()
                     .relative()
                     .flex_shrink_0()
-                    .w(px(300.0 * info_open))
+                    .w(px(INFO_PANEL_WIDTH * info_open))
                     .overflow_hidden()
                     .child(
                         self.render_info_panel()
@@ -362,26 +561,41 @@ impl PixoraApp {
             );
         }
         root = root.child(content);
-        if !self.fullscreen && is_video_path {
-            if tracks_open > 0.0 {
-                root = root.child(revealed_row(tracks_open, self.render_tracks_row(cx)));
-            }
-            if trim_open > 0.0 {
-                let row = if self.trim.is_some() {
-                    self.render_trim_row(cx)
-                } else {
-                    div()
-                        .h(px(44.0))
-                        .bg(rgba(BAR_TINT))
-                        .border_t(px(1.0))
-                        .border_color(rgb(0x27272a))
-                };
-                root = root.child(revealed_row(trim_open, row));
-            }
-            root = root.child(self.render_seek_row(cx));
+        if heights.tracks > 0.0 {
+            root = root.child(revealed_row(
+                chrome_open * tracks_open,
+                ROW_HEIGHT,
+                false,
+                self.render_tracks_row(cx),
+            ));
+        }
+        if heights.trim > 0.0 {
+            let row = if self.trim.is_some() {
+                self.render_trim_row(cx)
+            } else {
+                div()
+                    .h(px(ROW_HEIGHT))
+                    .bg(rgba(BAR_TINT))
+                    .border_t(px(1.0))
+                    .border_color(rgb(0x27272a))
+            };
+            root = root.child(revealed_row(
+                chrome_open * trim_open,
+                ROW_HEIGHT,
+                false,
+                row,
+            ));
+        }
+        if heights.seek > 0.0 {
+            root = root.child(revealed_row(
+                chrome_open,
+                SEEK_ROW_HEIGHT,
+                false,
+                self.render_seek_row(cx),
+            ));
         }
 
-        if !self.fullscreen {
+        if heights.strip > 0.0 {
             let mut strip = div()
                 .h(px(44.0))
                 .flex_shrink_0()
@@ -540,7 +754,7 @@ impl PixoraApp {
                             this.zoom_in(1.25, point(px(0.0), px(0.0)), cx)
                         })),
                 );
-            root = root.child(strip);
+            root = root.child(revealed_row(chrome_open, ROW_HEIGHT, false, strip));
         }
 
         root
@@ -632,6 +846,7 @@ impl PixoraApp {
     }
 
     fn toggle_info(&mut self, cx: &mut Context<Self>) {
+        self.chrome_activity(cx);
         self.show_info = !self.show_info;
         if self.show_info {
             self.load_info(cx);
@@ -648,10 +863,12 @@ impl PixoraApp {
     }
 
     pub(super) fn on_edit(&mut self, _: &Edit, _: &mut Window, cx: &mut Context<Self>) {
+        self.chrome_activity(cx);
         self.enter_editor(cx);
     }
 
     fn navigate(&mut self, next: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.chrome_activity(cx);
         if let Some(index) = neighbor(&self.visible, self.current, next) {
             self.set_current(index, window, cx);
         }
@@ -661,6 +878,7 @@ impl PixoraApp {
         if self.editor_is_saving() {
             if self.trim.is_some() {
                 self.trim = None;
+                self.chrome_activity(cx);
                 cx.notify();
                 return;
             }
@@ -673,6 +891,7 @@ impl PixoraApp {
         if self.fullscreen {
             self.fullscreen = false;
             window.toggle_fullscreen();
+            self.reset_chrome();
         } else {
             self.show_gallery(window, cx);
         }
@@ -681,6 +900,7 @@ impl PixoraApp {
 
     pub(super) fn show_gallery(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.screen = Screen::Gallery;
+        self.reset_chrome();
         self.reset_view();
         self.release_animation();
         self.release_video();
@@ -698,6 +918,7 @@ impl PixoraApp {
     ) {
         self.fullscreen = !self.fullscreen;
         window.toggle_fullscreen();
+        self.reset_chrome();
         cx.notify();
     }
 
@@ -710,6 +931,7 @@ impl PixoraApp {
     }
 
     pub(super) fn on_zoom_fit(&mut self, _: &ZoomFit, _: &mut Window, cx: &mut Context<Self>) {
+        self.chrome_activity(cx);
         self.reset_view();
         cx.notify();
     }
@@ -805,6 +1027,7 @@ impl PixoraApp {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.chrome_activity(cx);
         if self.video.is_some() {
             self.toggle_video_playback(cx);
         } else {
@@ -813,6 +1036,7 @@ impl PixoraApp {
     }
 
     pub(super) fn on_next_frame(&mut self, _: &NextFrame, _: &mut Window, cx: &mut Context<Self>) {
+        self.chrome_activity(cx);
         if self.video.is_some() {
             self.step_video(true, cx);
         } else {
@@ -821,6 +1045,7 @@ impl PixoraApp {
     }
 
     pub(super) fn on_prev_frame(&mut self, _: &PrevFrame, _: &mut Window, cx: &mut Context<Self>) {
+        self.chrome_activity(cx);
         if self.video.is_some() {
             self.step_video(false, cx);
         } else {
@@ -895,6 +1120,7 @@ impl PixoraApp {
             Some(next) if next > fit => self.zoom_to(next, anchor, cx),
             Some(_) => {
                 // Reached fit: back to fit mode with the photo centred.
+                self.chrome_activity(cx);
                 self.reset_view();
                 cx.notify();
             }
@@ -905,6 +1131,7 @@ impl PixoraApp {
     /// Sets an absolute scale, keeping the photo point under `anchor` (offset from the area
     /// centre) fixed. `image_bounds` re-clamps the pan on the next render.
     fn zoom_to(&mut self, scale: f32, anchor: Point<Pixels>, cx: &mut Context<Self>) {
+        self.chrome_activity(cx);
         let next = scale.clamp(MIN_ZOOM, MAX_ZOOM);
         let ratio = next / self.effective_zoom();
         self.pan = point(
@@ -960,6 +1187,7 @@ impl PixoraApp {
     }
 
     fn set_stars(&mut self, stars: u8, cx: &mut Context<Self>) {
+        self.chrome_activity(cx);
         if matches!(self.screen, Screen::Gallery) {
             self.mark_selection(|m| m.stars = stars.min(5), cx);
             return;
@@ -977,6 +1205,7 @@ impl PixoraApp {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        self.chrome_activity(cx);
         if matches!(self.screen, Screen::Gallery) {
             self.mark_selection(|m| m.flag = flag, cx);
             return;
@@ -1145,6 +1374,38 @@ fn image_bounds(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chrome_heights_follow_openness() {
+        assert_eq!(
+            chrome_heights(1.0, 1.0, 0.0, true, false),
+            ChromeHeights {
+                top: ROW_HEIGHT,
+                strip: ROW_HEIGHT,
+                seek: SEEK_ROW_HEIGHT,
+                tracks: ROW_HEIGHT,
+                trim: 0.0,
+            }
+        );
+        assert_eq!(chrome_heights(0.0, 1.0, 1.0, true, false).total(), 0.0);
+        assert_eq!(
+            chrome_heights(0.5, 1.0, 1.0, true, false).total(),
+            (ROW_HEIGHT * 4.0 + SEEK_ROW_HEIGHT) * 0.5
+        );
+        assert_eq!(
+            chrome_heights(1.0, 1.0, 1.0, false, false).total(),
+            ROW_HEIGHT * 2.0
+        );
+        assert_eq!(chrome_heights(1.0, 1.0, 1.0, true, true).total(), 0.0);
+    }
+
+    #[test]
+    fn within_click_slop_accepts_small_jitter() {
+        let start = point(px(10.0), px(10.0));
+        assert!(within_click_slop(start, point(px(14.0), px(6.0))));
+        assert!(!within_click_slop(start, point(px(14.1), px(10.0))));
+        assert!(!within_click_slop(start, point(px(10.0), px(5.9))));
+    }
 
     #[test]
     fn zoom_out_stops_at_fit() {
