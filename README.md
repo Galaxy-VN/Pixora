@@ -24,6 +24,16 @@
 </p>
 
 <p align="center">
+  <a href="assets/pixora-film.mp4" title="Watch the film with sound (22s, 1080p60)">
+    <img src="assets/pixora-film.webp" width="860" alt="Pixora film: open a folder, zoom into a photo, cull keepers, play video with controls that get out of the way, then a 3D orbit of photos circles the Pixora mark and dissolves into it.">
+  </a>
+</p>
+
+<p align="center">
+  <sub><a href="assets/pixora-film.mp4">▶ Watch the 22-second film with sound (1080p60 MP4)</a></sub>
+</p>
+
+<p align="center">
   <a href="#features">Features</a> ·
   <a href="#install">Install</a> ·
   <a href="#keyboard-shortcuts-viewer">Shortcuts</a> ·
