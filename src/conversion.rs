@@ -76,7 +76,7 @@ pub fn is_noop(source: &Path, target: Target, scale: u32) -> bool {
         .unwrap_or_default()
         .to_string_lossy()
         .to_lowercase();
-    ext == target.ext() || (target == Target::Jpg && ext == "jpeg")
+    ext == target.ext() || (target == Target::Jpg && matches!(ext.as_str(), "jpeg" | "jfif"))
 }
 
 /// Converts `source` and returns the new file's path (same folder, never overwrites).
@@ -397,6 +397,7 @@ mod tests {
     #[test]
     fn is_noop_matches_same_format_at_full_size() {
         assert!(is_noop(Path::new("x.jpeg"), Target::Jpg, 100));
+        assert!(is_noop(Path::new("x.jfif"), Target::Jpg, 100));
         assert!(!is_noop(Path::new("x.jpg"), Target::Jpg, 75));
         assert!(!is_noop(Path::new("x.gif"), Target::GifLow, 100));
         assert!(!is_noop(Path::new("x.png"), Target::Pdf, 100));

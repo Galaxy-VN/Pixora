@@ -70,7 +70,7 @@ pub fn format_label(path: &Path) -> String {
         .to_string_lossy()
         .to_lowercase();
     match ext.as_str() {
-        "jpg" | "jpeg" => "JPEG".into(),
+        "jpg" | "jpeg" | "jfif" => "JPEG".into(),
         "tif" | "tiff" => "TIFF".into(),
         "heic" | "heif" | "hif" => "HEIC".into(),
         _ => ext.to_uppercase(),
@@ -291,6 +291,7 @@ mod tests {
         assert_eq!(format_label(Path::new("f.HEIC")), "HEIC");
         assert_eq!(format_label(Path::new("g.hif")), "HEIC");
         assert_eq!(format_label(Path::new("h.cr3")), "CR3");
+        assert_eq!(format_label(Path::new("i.JFIF")), "JPEG");
     }
 
     #[test]

@@ -435,6 +435,12 @@ impl PixoraApp {
         let area_top = heights.top;
         let half_width = f32::from(area_size.width) / 2.0;
         let half_height = f32::from(area_size.height) / 2.0;
+        let anchor_at = move |position: Point<Pixels>| {
+            point(
+                position.x - px(half_width),
+                position.y - px(area_top + half_height),
+            )
+        };
         area = area.child(
             div()
                 .absolute()
@@ -446,10 +452,7 @@ impl PixoraApp {
                     cx.listener(move |this, event: &gpui_kit::ScrollEvent, _, cx| {
                         this.chrome_activity(cx);
                         let delta = f32::from(event.delta.pixel_delta(px(16.0)).y);
-                        let anchor = point(
-                            event.position.x - px(half_width),
-                            event.position.y - px(area_top + half_height),
-                        );
+                        let anchor = anchor_at(event.position);
                         // One wheel notch (16 px) is a 1.1× step; smaller trackpad deltas zoom
                         // proportionally less.
                         let factor = 1.1_f32.powf((delta.abs() / 16.0).min(1.0));
@@ -457,6 +460,19 @@ impl PixoraApp {
                             this.zoom_in(factor, anchor, cx);
                         } else if delta < 0.0 {
                             this.zoom_out(factor, anchor, cx);
+                        }
+                    }),
+                )
+                .on_pinch(
+                    cx.listener(move |this, event: &gpui_kit::PinchEvent, _, cx| {
+                        this.chrome_activity(cx);
+                        let anchor = anchor_at(event.position);
+                        // `delta` is relative to the previous event; start and end events carry 0.
+                        let factor = 1.0 + event.delta;
+                        if factor > 1.0 {
+                            this.zoom_in(factor, anchor, cx);
+                        } else if factor > 0.0 && factor < 1.0 {
+                            this.zoom_out(1.0 / factor, anchor, cx);
                         }
                     }),
                 )

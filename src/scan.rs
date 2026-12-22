@@ -4,9 +4,10 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 pub const EXTS: &[&str] = &[
-    "jpg", "jpeg", "png", "gif", "webp", "avif", "bmp", "tif", "tiff", "ico", "tga", "qoi", "heic",
-    "heif", "hif", "dng", "cr2", "cr3", "crw", "nef", "nrw", "arw", "srf", "sr2", "orf", "rw2",
-    "raf", "pef", "srw", "3fr", "fff", "iiq", "erf", "kdc", "dcr", "mef", "mos", "mrw", "x3f",
+    "jpg", "jpeg", "jfif", "png", "gif", "webp", "avif", "bmp", "tif", "tiff", "ico", "tga", "qoi",
+    "heic", "heif", "hif", "dng", "cr2", "cr3", "crw", "nef", "nrw", "arw", "srf", "sr2", "orf",
+    "rw2", "raf", "pef", "srw", "3fr", "fff", "iiq", "erf", "kdc", "dcr", "mef", "mos", "mrw",
+    "x3f",
 ];
 
 /// Videos Media Foundation plays; they share the photo list but are never decoded as stills.
@@ -19,7 +20,7 @@ pub const RAW_EXTS: &[&str] = &[
     "dng", "cr2", "cr3", "crw", "nef", "nrw", "arw", "srf", "sr2", "orf", "rw2", "raf", "pef",
     "srw", "3fr", "fff", "iiq", "erf", "kdc", "dcr", "mef", "mos", "mrw", "x3f",
 ];
-pub const EDITABLE: &[&str] = &["jpg", "jpeg", "png", "webp", "bmp", "tif", "tiff"];
+pub const EDITABLE: &[&str] = &["jpg", "jpeg", "jfif", "png", "webp", "bmp", "tif", "tiff"];
 
 pub fn is_image(path: &Path) -> bool {
     path.extension().is_some_and(|ext| {
@@ -115,11 +116,33 @@ pub fn scan_folder(dir: &Path) -> io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
     Ok((subdirs, images))
 }
 
+/// Case-insensitive sort key that orders digit runs by value (`12` before `120`): each run is
+/// stored as `0`, its length without leading zeros, then the digits. The name itself breaks ties.
 fn name_key(path: &Path) -> String {
-    path.file_name()
+    let name = path
+        .file_name()
         .unwrap_or_default()
         .to_string_lossy()
-        .to_lowercase()
+        .to_lowercase();
+    let mut key = String::with_capacity(name.len() * 2 + 8);
+    let mut rest = name.as_str();
+    while let Some(start) = rest.find(|c: char| c.is_ascii_digit()) {
+        key.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let end = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        let digits = rest[..end].trim_start_matches('0');
+        key.push('0');
+        // Windows file names hold at most 255 characters, so the length is always a valid char.
+        key.push(char::from_u32(digits.len() as u32).unwrap_or(char::MAX));
+        key.push_str(digits);
+        rest = &rest[end..];
+    }
+    key.push_str(rest);
+    key.push('\0');
+    key.push_str(&name);
+    key
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -430,6 +453,69 @@ mod tests {
     }
 
     #[test]
+    fn names_sort_numbers_by_value() {
+        let temp = TempDir::new("natural");
+        for n in 1..=130 {
+            fs::write(temp.0.join(format!("{n}.jpg")), b"photo").expect("write photo");
+        }
+        let (_, images) = scan_folder(&temp.0).expect("scan folder");
+        let names: Vec<_> = images
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            (1..=130).map(|n| format!("{n}.jpg")).collect::<Vec<_>>()
+        );
+
+        let mut sorted = images.clone();
+        sort_images(&mut sorted, SortKey::Name, true);
+        let names: Vec<_> = sorted
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            (1..=130)
+                .rev()
+                .map(|n| format!("{n}.jpg"))
+                .collect::<Vec<_>>()
+        );
+
+        let mut mixed = [
+            "IMG_10.jpg",
+            "img_2.jpg",
+            "IMG_1.jpg",
+            "a10.jpg",
+            "a2.jpg",
+            "01.jpg",
+            "1.jpg",
+            "100000000000000000000000.jpg",
+            "99999999999999999999999.jpg",
+        ]
+        .map(|name| temp.0.join(name));
+        sort_images(&mut mixed, SortKey::Name, false);
+        let names: Vec<_> = mixed
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "01.jpg",
+                "1.jpg",
+                "99999999999999999999999.jpg",
+                "100000000000000000000000.jpg",
+                "a2.jpg",
+                "a10.jpg",
+                "IMG_1.jpg",
+                "img_2.jpg",
+                "IMG_10.jpg",
+            ]
+        );
+    }
+
+    #[test]
     fn heif_and_raw_are_images() {
         for name in ["a.HEIC", "b.hif", "c.CR3", "d.nef"] {
             let path = Path::new(name);
@@ -442,5 +528,6 @@ mod tests {
         assert!(is_raw(Path::new("c.CR3")));
         assert!(!is_raw(Path::new("a.HEIC")));
         assert!(!is_editable(Path::new("c.CR3")));
+        assert!(is_image(Path::new("a.JFIF")) && is_editable(Path::new("a.JFIF")));
     }
 }

@@ -44,8 +44,8 @@
 ## Features
 
 - **Gallery**: browse a folder as a thumbnail grid, open subfolders, and filter by All, Picked, Rejected, Unflagged, or Duplicates. Format, Camera, Lens and Year filters combine with the flag filter.
-- **Sidebar**: pinned folders, recent folders, Places (Pictures, Videos, Desktop, Downloads and drives), smart albums (Picked, 4 stars and up, 5 stars), virtual albums saved in `albums.json`, a folder tree of the open folder, and the Format/Camera/Lens/Year filters with counts. Drag its edge to resize it or hide it from the toolbar; with no folder argument, Pixora reopens the last folder you opened.
-- **Viewer**: shows photos at native size without upscaling blur. Mouse-wheel zoom anchored at the cursor (up to 800%), an editable zoom box with presets and a slider, a Fit percentage that follows the window size, drag to pan (the photo never slides past its own edges), fullscreen, and EXIF orientation support.
+- **Sidebar**: pinned folders, recent folders (a folder joins after you open it 3 times; existing entries keep their place), Places (Pictures, Videos, Desktop, Downloads and drives), smart albums (Picked, 4 stars and up, 5 stars), virtual albums saved in `albums.json`, a folder tree of the open folder, and the Format/Camera/Lens/Year filters with counts. Drag its edge to resize it or hide it from the toolbar; with no folder argument, Pixora opens your Pictures folder.
+- **Viewer**: shows photos at native size without upscaling blur. Mouse-wheel or two-finger touchpad pinch zoom anchored at the cursor (up to 800%), an editable zoom box with presets and a slider, a Fit percentage that follows the window size, drag to pan (the photo never slides past its own edges), fullscreen, and EXIF orientation support.
 - **Info panel**: file size, dimensions, camera, lens, exposure, ISO, GPS, and a brightness histogram.
 - **Culling**: pick (`P`), reject (`X`), and rate 1–5 stars, then move every rejected photo into a `_rejected` subfolder in one click. Ctrl+click, Shift+click, or Ctrl+A selects several photos for batch culling, conversion, metadata removal or recycling.
 - **Remove metadata**: writes a `name_clean.ext` copy without EXIF, GPS, XMP, IPTC or comments. JPEG, PNG and WebP keep their pixels unless an EXIF rotation has to be baked in.
@@ -55,7 +55,7 @@
 - **Windows integration**: shows up in *Open with* and *Default apps*, uses a translucent Acrylic window, and adds a **Pixora ▸** Explorer menu for converting photos or removing metadata without opening the app. It handles a whole selection at once, in one background process, with a single error summary if anything fails.
 - **Automatic updates**: Pixora checks GitHub Releases at startup and hourly while it is open, downloads a newer release in the background with progress shown on **Restart to update**, verifies it against GitHub's SHA-256, and installs it in place on exit or from **Restart to update**. **Settings → Check for updates** checks immediately, even with automatic updates off. All-users installs ask for administrator approval before replacing the program. If you are on 0.12.0 or older, install 0.13.0 manually once: older builds check only at startup and can miss releases.
 
-**Supported formats:** JPEG, PNG, GIF (animated), WebP (animated), AVIF (view only), BMP, TIFF, ICO, TGA, QOI, plus MP4, M4V, WebM, MKV and MOV video. Animations have play/pause (Space) and frame stepping (`,` and `.`). Editing is available for JPEG, PNG, WebP, BMP, and TIFF. HEIC/HEIF and camera RAW are view and convert-from only (not editable).
+**Supported formats:** JPEG (`.jpg`, `.jpeg`, `.jfif`), PNG, GIF (animated), WebP (animated), AVIF (view only), BMP, TIFF, ICO, TGA, QOI, plus MP4, M4V, WebM, MKV and MOV video. Animations have play/pause (Space) and frame stepping (`,` and `.`). Editing is available for JPEG, PNG, WebP, BMP, and TIFF. HEIC/HEIF and camera RAW are view and convert-from only (not editable).
 
 ## Install
 
@@ -95,7 +95,7 @@ Ratings, flags, albums, pinned/recent folders and settings are kept in `%LOCALAP
 | `[` / `]` | Video trim: set start / end at the playhead |
 | `1`–`5`, `` ` `` | Set star rating; `` ` `` clears it |
 
-You can also use the mouse wheel to zoom, drag to pan, double-click to toggle 2× zoom, and click the picture to show or hide the video viewer's controls.
+You can also use the mouse wheel or a touchpad pinch to zoom, drag to pan, double-click to toggle 2× zoom, and click the picture to show or hide the video viewer's controls.
 
 In the gallery: `Ctrl+A` selects all visible photos, `Esc` clears the selection, `P` / `X` / `U` pick, reject or unflag the selection, `1`–`5` and `` ` `` rate it, and `Delete` recycles it.
 

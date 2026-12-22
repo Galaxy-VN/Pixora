@@ -639,7 +639,7 @@ impl PixoraApp {
     }
 
     pub fn open_folder(&mut self, dir: PathBuf, select: Option<PathBuf>, cx: &mut Context<Self>) {
-        self.open_source(Source::Folder(dir), select, cx);
+        self.open_source_inner(Source::Folder(dir), select, true, cx);
     }
 
     pub(super) fn folder(&self) -> Option<&Path> {
@@ -662,15 +662,9 @@ impl PixoraApp {
     }
 
     pub(super) fn open_default(&mut self, cx: &mut Context<Self>) {
-        let dir = self
-            .settings
-            .recent_folders
-            .iter()
-            .find(|dir| dir.is_dir())
-            .cloned()
-            .or_else(|| dirs::picture_dir().filter(|dir| dir.is_dir()));
+        let dir = dirs::picture_dir().filter(|dir| dir.is_dir());
         if let Some(dir) = dir {
-            self.open_folder(dir, None, cx);
+            self.open_source_inner(Source::Folder(dir), None, false, cx);
         } else {
             self.source = None;
             self.images.clear();
@@ -696,6 +690,16 @@ impl PixoraApp {
     }
 
     pub fn open_source(&mut self, source: Source, select: Option<PathBuf>, cx: &mut Context<Self>) {
+        self.open_source_inner(source, select, true, cx);
+    }
+
+    fn open_source_inner(
+        &mut self,
+        source: Source,
+        select: Option<PathBuf>,
+        track_visit: bool,
+        cx: &mut Context<Self>,
+    ) {
         let (source, subdirs, images) = match source {
             Source::Folder(dir) => {
                 let dir = dir.canonicalize().unwrap_or(dir);
@@ -743,8 +747,14 @@ impl PixoraApp {
         self.release_animation();
         self.release_video();
         if let Source::Folder(dir) = &source {
-            if !same_source && self.settings.recent_folders.first() != Some(dir) {
-                settings::remember(&mut self.settings.recent_folders, dir);
+            if !same_source
+                && track_visit
+                && settings::visit(
+                    &mut self.settings.recent_folders,
+                    &mut self.settings.folder_visits,
+                    dir,
+                )
+            {
                 self.save_settings();
             }
             if self

@@ -56,7 +56,9 @@ pub fn save_edited(source: &Path, transform: &Transform) -> Result<PathBuf> {
     let parent = source.parent().unwrap_or_else(|| Path::new("."));
     let stem = source.file_stem().unwrap_or_default().to_string_lossy();
     let extension = source.extension().unwrap_or_default().to_string_lossy();
-    let jpeg = extension.eq_ignore_ascii_case("jpg") || extension.eq_ignore_ascii_case("jpeg");
+    let jpeg = ["jpg", "jpeg", "jfif"]
+        .iter()
+        .any(|e| extension.eq_ignore_ascii_case(e));
     let format = if jpeg {
         None
     } else {
@@ -201,12 +203,15 @@ mod tests {
     #[test]
     fn jpeg_copy_is_decodable_and_source_bytes_are_unchanged() {
         let temp = TempDir::new();
-        let source = temp.0.join("x.jpg");
-        sample().save(&source).expect("write source JPEG");
-        let original = std::fs::read(&source).expect("read source bytes");
+        for (source_name, edited_name) in [("x.jpg", "x_edited.jpg"), ("y.jfif", "y_edited.jfif")] {
+            let source = temp.0.join(source_name);
+            sample().save(&source).expect("write source JPEG");
+            let original = std::fs::read(&source).expect("read source bytes");
 
-        let edited = save_edited(&source, &Transform::default()).expect("save edited JPEG");
-        assert_eq!(std::fs::read(&source).unwrap(), original);
-        assert_eq!(image::open(edited).unwrap().dimensions(), (4, 2));
+            let edited = save_edited(&source, &Transform::default()).expect("save edited JPEG");
+            assert_eq!(edited, temp.0.join(edited_name));
+            assert_eq!(std::fs::read(&source).unwrap(), original);
+            assert_eq!(image::open(edited).unwrap().dimensions(), (4, 2));
+        }
     }
 }

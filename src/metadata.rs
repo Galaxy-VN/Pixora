@@ -23,7 +23,7 @@ enum Kind {
 fn kind(path: &Path) -> Option<Kind> {
     let ext = path.extension()?.to_string_lossy().to_lowercase();
     match ext.as_str() {
-        "jpg" | "jpeg" => Some(Kind::Jpeg),
+        "jpg" | "jpeg" | "jfif" => Some(Kind::Jpeg),
         "png" => Some(Kind::Png),
         "webp" => Some(Kind::Webp),
         _ => None,
@@ -254,13 +254,17 @@ mod tests {
         let temp = TempDir::new();
         let src = jpeg(&temp.0, 1);
         assert!(has_exif(&src));
-        let out = strip_metadata(&src).unwrap();
-        assert_eq!(out, temp.0.join("src_clean.jpg"));
-        assert!(!has_exif(&out));
-        assert_eq!(
-            image::open(&src).unwrap().to_rgb8(),
-            image::open(&out).unwrap().to_rgb8()
-        );
+        let jfif = temp.0.join("copy.jfif");
+        fs::copy(&src, &jfif).unwrap();
+        for (input, expected) in [(&src, "src_clean.jpg"), (&jfif, "copy_clean.jfif")] {
+            let out = strip_metadata(input).unwrap();
+            assert_eq!(out, temp.0.join(expected));
+            assert!(!has_exif(&out));
+            assert_eq!(
+                image::open(input).unwrap().to_rgb8(),
+                image::open(&out).unwrap().to_rgb8()
+            );
+        }
     }
 
     #[test]
