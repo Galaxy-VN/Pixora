@@ -24,13 +24,13 @@
 </p>
 
 <p align="center">
-  <a href="assets/pixora-film.mp4" title="Watch the film with sound (22s, 1080p60)">
-    <img src="assets/pixora-film.webp" width="860" alt="Pixora film: open a folder, zoom into a photo, cull keepers, play video with controls that get out of the way, then a 3D orbit of photos circles the Pixora mark and dissolves into it.">
+  <a href="assets/pixora-film.mp4" title="Watch the film with sound (30s, 1080p60)">
+    <img src="assets/pixora-film.webp" width="860" alt="Pixora film: photos fly into the gallery in 3D, zoom into a photo, cull keepers into a 3D deck, play a falling cherry-blossom demo in the video player, save a frame, then a full 3D orbit of photos spins and disappears to leave only the Pixora mark.">
   </a>
 </p>
 
 <p align="center">
-  <sub><a href="assets/pixora-film.mp4">▶ Watch the 22-second film with sound (1080p60 MP4)</a></sub>
+  <sub><a href="assets/pixora-film.mp4">▶ Watch the 30-second film with sound (1080p60 MP4)</a></sub>
 </p>
 
 <p align="center">
