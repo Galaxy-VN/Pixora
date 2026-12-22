@@ -15,4 +15,12 @@ $iscc = @(
 if (-not $iscc) { throw 'Inno Setup 6 not found. Install it: winget install JRSoftware.InnoSetup' }
 
 & $iscc "/DAppVersion=$version" "$PSScriptRoot\pixora.iss"
-exit $LASTEXITCODE
+if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+# Read by src/update.rs; must be uploaded with every release.
+# .NET rather than Get-FileHash, which fails to load when PowerShell 7's PSModulePath is inherited.
+$bytes = [IO.File]::ReadAllBytes("$root\target\release\pixora.exe")
+$hash = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($bytes))
+$hash = $hash.Replace('-', '').ToLowerInvariant()
+$json = '{{"version":"{0}","size":{1},"sha256":"{2}"}}' -f $version, $bytes.Length, $hash
+[IO.File]::WriteAllText("$root\dist\update.json", $json)

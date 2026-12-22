@@ -1,5 +1,5 @@
-//! Self-update from GitHub Releases: download the portable exe, check it against GitHub's
-//! SHA-256, and swap it in place. Windows lets a running exe be renamed, so the next start
+//! Self-update from GitHub Releases: download the portable exe, check it against the SHA-256 in
+//! the release's `update.json`, and swap it in place. Windows lets a running exe be renamed, so the next start
 //! already runs the new version. A copy whose folder is not writable stages the download in
 //! `updates/` and asks for administrator approval when installing.
 
@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
-use serde_json::Value;
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_CANCELLED};
 use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
@@ -25,7 +25,7 @@ use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE};
 
 use crate::settings::{Channel, Settings};
 
-const API: &str = "https://api.github.com/repos/Galaxy-VN/Pixora/releases";
+const RELEASES: &str = "https://github.com/Galaxy-VN/Pixora/releases";
 pub(crate) const CHECK_EVERY: Duration = Duration::from_secs(3600);
 pub(crate) const RETRY_EVERY: Duration = Duration::from_secs(15 * 60);
 const LOCK_STALE: Duration = Duration::from_secs(15 * 60);
@@ -140,49 +140,43 @@ fn asset_name(version: &str) -> String {
     format!("Pixora-{version}-portable-x64.exe")
 }
 
-fn release(item: &Value, current: &Version, channel: Channel) -> Option<(Version, Release)> {
-    if item["draft"].as_bool() == Some(true) {
-        return None;
-    }
-    let tag = item["tag_name"].as_str()?;
-    let version = Version::parse(tag)?;
-    if version <= *current || (channel == Channel::Stable && version.is_pre()) {
-        return None;
-    }
-    let name = tag.strip_prefix('v').unwrap_or(tag);
-    let asset_name = asset_name(name);
-    let asset = item["assets"]
-        .as_array()?
-        .iter()
-        .find(|asset| asset["name"].as_str() == Some(&asset_name))?;
-    // Nothing installs without a digest to check it against.
-    let sha256 = asset["digest"]
-        .as_str()?
-        .strip_prefix("sha256:")?
-        .to_ascii_lowercase();
-    Some((
-        version,
-        Release {
-            version: name.to_string(),
-            url: asset["browser_download_url"].as_str()?.to_string(),
-            size: asset["size"].as_u64()?,
-            sha256,
-        },
-    ))
+/// `update.json`, published with every release; `installer/build.ps1` writes it.
+#[derive(Deserialize)]
+struct Manifest {
+    version: String,
+    size: u64,
+    sha256: String,
 }
 
-/// `/releases/latest` answers one object, `/releases` an array; both work here.
-fn pick(json: &str, current: &Version, channel: Channel) -> Option<Release> {
-    let value: Value = serde_json::from_str(json).ok()?;
-    let items = match &value {
-        Value::Array(items) => items.as_slice(),
-        single => std::slice::from_ref(single),
-    };
-    items
-        .iter()
-        .filter_map(|item| release(item, current, channel))
+/// The release `json` describes, when it is newer than `current` and allowed on `channel`.
+fn parse_manifest(json: &[u8], current: &Version, channel: Channel) -> Result<Option<Release>> {
+    let manifest: Manifest =
+        serde_json::from_slice(json).map_err(|error| anyhow!("invalid update.json: {error}"))?;
+    let hex = manifest.sha256.len() == 64 && manifest.sha256.bytes().all(|b| b.is_ascii_hexdigit());
+    let version = Version::parse(&manifest.version)
+        .filter(|_| hex && !manifest.version.starts_with('v'))
+        .ok_or_else(|| anyhow!("invalid update.json"))?;
+    if version <= *current || (channel == Channel::Stable && version.is_pre()) {
+        return Ok(None);
+    }
+    let name = manifest.version;
+    Ok(Some(Release {
+        url: format!("{RELEASES}/download/v{name}/{}", asset_name(&name)),
+        size: manifest.size,
+        sha256: manifest.sha256.to_ascii_lowercase(),
+        version: name,
+    }))
+}
+
+/// The highest version tag in GitHub's `releases.atom`, which lists pre-releases too.
+fn newest_tag(feed: &str) -> Option<(Version, &str)> {
+    feed.split("/releases/tag/")
+        .skip(1)
+        .filter_map(|piece| {
+            let tag = piece.split('"').next()?;
+            Some((Version::parse(tag)?, tag))
+        })
         .max_by(|a, b| a.0.cmp(&b.0))
-        .map(|(_, release)| release)
 }
 
 fn curl() -> Command {
@@ -191,7 +185,18 @@ fn curl() -> Command {
     Command::new(PathBuf::from(root).join("System32").join("curl.exe"))
 }
 
-fn fetch_json(url: &str) -> Result<Vec<u8>> {
+/// curl's own `(22) The requested URL returned error: 404` line, or its exit code when silent.
+fn curl_error(code: Option<i32>, stderr: &str) -> anyhow::Error {
+    let text = stderr.trim();
+    let text = text.strip_prefix("curl: ").unwrap_or(text);
+    if text.is_empty() {
+        anyhow!("curl exit {}", code.unwrap_or(-1))
+    } else {
+        anyhow!("{text}")
+    }
+}
+
+fn fetch(url: &str) -> Result<Vec<u8>> {
     let output = curl()
         .args([
             "-fsSL",
@@ -201,17 +206,14 @@ fn fetch_json(url: &str) -> Result<Vec<u8>> {
             "15",
             "-H",
             "User-Agent: Pixora",
-            "-H",
-            "Accept: application/vnd.github+json",
         ])
         .arg(url)
         .creation_flags(CREATE_NO_WINDOW)
         .output()?;
     if !output.status.success() {
-        return Err(anyhow!(
-            "curl exit {}: {}",
-            output.status.code().unwrap_or(-1),
-            String::from_utf8_lossy(&output.stderr).trim()
+        return Err(curl_error(
+            output.status.code(),
+            &String::from_utf8_lossy(&output.stderr),
         ));
     }
     Ok(output.stdout)
@@ -222,20 +224,29 @@ fn check_in(
     settings: &Settings,
     current: &Version,
     throttle: bool,
-    fetcher: impl FnOnce(&str) -> Result<Vec<u8>>,
+    fetcher: impl Fn(&str) -> Result<Vec<u8>>,
 ) -> Result<CheckOutcome> {
     let stamp = dir.join("last-check");
     if throttle && let Some(age) = age(&stamp).filter(|age| *age < CHECK_EVERY) {
         return Ok(CheckOutcome::Throttled(CHECK_EVERY.saturating_sub(age)));
     }
-    let url = match settings.update_channel {
-        Channel::Stable => format!("{API}/latest"),
-        Channel::PreRelease => format!("{API}?per_page=20"),
+    let release = match settings.update_channel {
+        Channel::Stable => {
+            let json = fetcher(&format!("{RELEASES}/latest/download/update.json"))?;
+            parse_manifest(&json, current, Channel::Stable)?
+        }
+        Channel::PreRelease => {
+            let feed = String::from_utf8(fetcher(&format!("{RELEASES}.atom"))?)?;
+            let (version, tag) = newest_tag(&feed)
+                .ok_or_else(|| anyhow!("no version found in the GitHub release feed"))?;
+            if version > *current {
+                let json = fetcher(&format!("{RELEASES}/download/{tag}/update.json"))?;
+                parse_manifest(&json, current, Channel::PreRelease)?
+            } else {
+                None
+            }
+        }
     };
-    let json = String::from_utf8(fetcher(&url)?)?;
-    serde_json::from_str::<Value>(&json)
-        .map_err(|error| anyhow!("invalid GitHub response: {error}"))?;
-    let release = pick(&json, current, settings.update_channel);
     fs::create_dir_all(dir)?;
     fs::write(&stamp, b"")?;
     Ok(release.map_or(CheckOutcome::UpToDate, CheckOutcome::Available))
@@ -248,7 +259,7 @@ pub fn check(settings: &Settings, throttle: bool) -> Result<CheckOutcome> {
         settings,
         &Version::current(),
         throttle,
-        fetch_json,
+        fetch,
     )
 }
 
@@ -578,11 +589,7 @@ fn download_file(url: &str, out: &Path, total: u64, progress: &AtomicU64) -> Res
     let stderr = stderr_reader.join().unwrap_or_default();
     if !status.success() {
         let _ = fs::remove_file(out);
-        return Err(anyhow!(
-            "curl exit {}: {}",
-            status.code().unwrap_or(-1),
-            stderr.trim()
-        ));
+        return Err(curl_error(status.code(), &stderr));
     }
     if total > 0 {
         progress.store(total, AtomicOrdering::Relaxed);
@@ -667,7 +674,6 @@ pub fn restart(args: &[String]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     struct TempDir(PathBuf);
@@ -695,35 +701,17 @@ mod tests {
         Version::parse(text).expect("valid version")
     }
 
-    fn digest() -> String {
-        format!("sha256:{}", "A".repeat(64))
+    fn manifest(version: &str) -> String {
+        format!(
+            r#"{{"version":"{version}","size":10,"sha256":"{}"}}"#,
+            "A".repeat(64)
+        )
     }
 
-    fn item(tag: &str, digest: Option<String>, asset: bool) -> Value {
-        let name = format!("Pixora-{}-portable-x64.exe", tag.trim_start_matches('v'));
-        let mut assets = Vec::new();
-        if asset {
-            let mut entry = json!({
-                "name": name,
-                "size": 10,
-                "browser_download_url": format!("https://example.test/{name}"),
-            });
-            if let Some(digest) = digest {
-                entry["digest"] = json!(digest);
-            }
-            assets.push(entry);
-        }
-        json!({
-            "tag_name": tag,
-            "html_url": format!("https://example.test/{tag}"),
-            "draft": false,
-            "assets": assets,
-        })
-    }
-
-    fn picked(items: Vec<Value>, current: &str, channel: Channel) -> Option<String> {
-        pick(&Value::Array(items).to_string(), &version(current), channel)
-            .map(|release| release.version)
+    fn feed(tags: &[&str]) -> String {
+        tags.iter()
+            .map(|tag| format!(r#"<link rel="alternate" href="{RELEASES}/tag/{tag}"/>"#))
+            .collect()
     }
 
     #[test]
@@ -764,55 +752,105 @@ mod tests {
 
     #[test]
     fn channel_decides_whether_prereleases_count() {
-        let items = || {
-            vec![
-                item("v0.9.0-beta.1", Some(digest()), true),
-                item("v0.8.1", Some(digest()), true),
-            ]
-        };
-        assert_eq!(
-            picked(items(), "0.8.0", Channel::Stable).as_deref(),
-            Some("0.8.1")
-        );
-        assert_eq!(
-            picked(items(), "0.8.0", Channel::PreRelease).as_deref(),
-            Some("0.9.0-beta.1")
-        );
-        let final_wins = vec![
-            item("v0.9.0-rc.1", Some(digest()), true),
-            item("v0.9.0", Some(digest()), true),
-        ];
-        assert_eq!(
-            picked(final_wins, "0.8.0", Channel::PreRelease).as_deref(),
-            Some("0.9.0")
-        );
+        let json = manifest("0.9.0-beta.1");
+        let current = version("0.8.0");
+        let stable = parse_manifest(json.as_bytes(), &current, Channel::Stable).expect("valid");
+        assert_eq!(stable, None);
+        let pre = parse_manifest(json.as_bytes(), &current, Channel::PreRelease).expect("valid");
+        assert_eq!(pre.map(|r| r.version).as_deref(), Some("0.9.0-beta.1"));
     }
 
     #[test]
-    fn unverifiable_old_and_draft_releases_are_skipped() {
-        let mut draft = item("v0.9.0", Some(digest()), true);
-        draft["draft"] = json!(true);
-        let items = vec![
-            item("v0.9.1", None, true),
-            item("v0.9.2", Some(digest()), false),
-            item("v0.8.0", Some(digest()), true),
-            item("v0.7.0", Some(digest()), true),
-            draft,
-        ];
-        assert_eq!(picked(items, "0.8.0", Channel::PreRelease), None);
+    fn old_versions_are_skipped_and_unverifiable_ones_rejected() {
+        let current = version("0.9.0");
+        for old in ["0.9.0", "0.8.0"] {
+            let release = parse_manifest(manifest(old).as_bytes(), &current, Channel::PreRelease)
+                .expect("valid");
+            assert_eq!(release, None, "{old}");
+        }
+        let good = manifest("0.9.1");
+        for bad in [
+            good.replace(&"A".repeat(64), &"A".repeat(63)),
+            good.replace(&"A".repeat(64), &"g".repeat(64)),
+            manifest("v0.9.1"),
+            good.replace("sha256", "sha1"),
+            "Not Found".to_owned(),
+        ] {
+            let result = parse_manifest(bad.as_bytes(), &current, Channel::Stable);
+            assert!(result.is_err(), "{bad}");
+        }
     }
 
     #[test]
-    fn latest_object_and_release_fields() {
-        let json = item("v0.9.0", Some(digest()), true).to_string();
-        let release = pick(&json, &version("0.8.0"), Channel::Stable).expect("newer release");
+    fn manifest_fields_become_the_release() {
+        let json = manifest("0.9.0");
+        let release = parse_manifest(json.as_bytes(), &version("0.8.0"), Channel::Stable)
+            .expect("valid")
+            .expect("newer release");
         assert_eq!(release.version, "0.9.0");
         assert_eq!(
             release.url,
-            "https://example.test/Pixora-0.9.0-portable-x64.exe"
+            "https://github.com/Galaxy-VN/Pixora/releases/download/v0.9.0/Pixora-0.9.0-portable-x64.exe"
         );
         assert_eq!(release.size, 10);
         assert_eq!(release.sha256, "a".repeat(64));
+    }
+
+    #[test]
+    fn newest_tag_reads_the_feed() {
+        let notes = format!("&lt;a href=&quot;{RELEASES}/tag/v9.0.0&quot;&gt;");
+        let feed = feed(&["v0.9.0-rc.1", "v0.10.0", "v0.9.0", "nightly"]) + &notes;
+        assert_eq!(newest_tag(&feed), Some((version("0.10.0"), "v0.10.0")));
+        assert_eq!(newest_tag("<feed></feed>"), None);
+    }
+
+    #[test]
+    fn prerelease_check_reads_feed_then_manifest() {
+        let temp = TempDir::new("check-pre");
+        let settings = Settings {
+            update_channel: Channel::PreRelease,
+            ..Settings::default()
+        };
+        let check = |current: &str| {
+            let urls = std::cell::RefCell::new(Vec::new());
+            let outcome = check_in(&temp.0, &settings, &version(current), false, |url| {
+                urls.borrow_mut().push(url.to_owned());
+                Ok(if url.ends_with(".atom") {
+                    feed(&["v0.9.0", "v0.10.0-beta.1"]).into_bytes()
+                } else {
+                    manifest("0.10.0-beta.1").into_bytes()
+                })
+            })
+            .expect("check");
+            (outcome, urls.into_inner())
+        };
+
+        let (outcome, urls) = check("0.9.0");
+        let CheckOutcome::Available(release) = outcome else {
+            panic!("expected an available update");
+        };
+        assert_eq!(release.version, "0.10.0-beta.1");
+        assert_eq!(
+            urls,
+            [
+                format!("{RELEASES}.atom"),
+                format!("{RELEASES}/download/v0.10.0-beta.1/update.json"),
+            ]
+        );
+
+        let (outcome, urls) = check("0.10.0-beta.1");
+        assert_eq!(outcome, CheckOutcome::UpToDate);
+        assert_eq!(urls, [format!("{RELEASES}.atom")]);
+    }
+
+    #[test]
+    fn curl_error_keeps_only_the_reason() {
+        let stderr = "curl: (22) The requested URL returned error: 403\r\n";
+        assert_eq!(
+            curl_error(Some(22), stderr).to_string(),
+            "(22) The requested URL returned error: 403"
+        );
+        assert_eq!(curl_error(Some(7), "").to_string(), "curl exit 7");
     }
 
     #[test]
@@ -946,9 +984,8 @@ mod tests {
         assert!(result.is_err());
         assert!(!temp.0.join("last-check").exists());
 
-        let json = item("v0.9.1", Some(digest()), true).to_string();
         let outcome = check_in(&temp.0, &settings, &current, true, |_| {
-            Ok(json.clone().into_bytes())
+            Ok(manifest("0.9.1").into_bytes())
         })
         .expect("retry after failed check");
         let CheckOutcome::Available(release) = outcome else {
@@ -962,8 +999,9 @@ mod tests {
         let temp = TempDir::new("check-throttle");
         let settings = Settings::default();
         let current = version("0.9.0");
-        let up_to_date = item("v0.9.0", Some(digest()), true).to_string();
-        let outcome = check_in(&temp.0, &settings, &current, true, |_| {
+        let up_to_date = manifest("0.9.0");
+        let outcome = check_in(&temp.0, &settings, &current, true, |url| {
+            assert_eq!(url, format!("{RELEASES}/latest/download/update.json"));
             Ok(up_to_date.clone().into_bytes())
         })
         .expect("first check");

@@ -1399,13 +1399,14 @@ impl PixoraApp {
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .gap(px(2.0))
                             .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(label))
                             .child(div().text_xs().text_color(muted).child(hint)),
                     )
-                    .child(control)
+                    .child(div().flex_none().child(control))
             };
             let divider = || div().h(px(1.0)).bg(rgb(0x2f2f35));
             let body = div()
