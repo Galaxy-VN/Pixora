@@ -12,7 +12,7 @@ use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::{Disableable, Selectable};
 use gpui_kit::{
     AppContext, Bounds, Context, Div, ParentElement, Pixels, RenderImage, SharedString, Size,
-    Styled, Task, Window, div, img, point, px, rgb, rgba, size,
+    Styled, Window, div, img, point, px, rgb, rgba, size,
 };
 use image::RgbaImage;
 
@@ -27,6 +27,45 @@ use crate::{SetTrimEnd, SetTrimStart, ToggleMute};
 
 /// Shortest clip the trim UI and the encoder accept, in seconds.
 const MIN_CLIP: f64 = 0.1;
+/// Seconds one arrow press moves a video.
+const SEEK_STEP: f64 = 5.0;
+/// Presses closer together than this add up, and the total stays on screen this long.
+const SEEK_BURST: Duration = Duration::from_millis(800);
+/// Fastest accepted repeat, so holding the key does not race to the end.
+const SEEK_REPEAT: Duration = Duration::from_millis(100);
+
+/// Arrow presses that are adding up into one jump.
+pub(super) struct SeekBurst {
+    /// Signed seconds shown on screen.
+    total: f64,
+    /// Where the player was last asked to go.
+    target: f64,
+    at: Instant,
+}
+
+/// The burst after one more press, or `None` when the press comes too soon to count.
+fn next_burst(
+    last: Option<&SeekBurst>,
+    forward: bool,
+    position: f64,
+    duration: f64,
+    now: Instant,
+) -> Option<SeekBurst> {
+    let step = if forward { SEEK_STEP } else { -SEEK_STEP };
+    let active = last.filter(|last| now.saturating_duration_since(last.at) < SEEK_BURST);
+    let same_way = active.filter(|last| (last.total > 0.0) == forward);
+    if same_way.is_some_and(|last| now.saturating_duration_since(last.at) < SEEK_REPEAT) {
+        return None;
+    }
+    // Stops short of the end, so seeking forward never ends or loops the clip.
+    let target =
+        (active.map_or(position, |last| last.target) + step).clamp(0.0, (duration - 0.1).max(0.0));
+    Some(SeekBurst {
+        total: same_way.map_or(0.0, |last| last.total) + step,
+        target,
+        at: now,
+    })
+}
 
 pub(super) struct VideoState {
     pub(super) path: PathBuf,
@@ -34,7 +73,8 @@ pub(super) struct VideoState {
     frame: Option<Arc<RenderImage>>,
     pub(super) status: PlayerStatus,
     view: Option<VideoView>,
-    _tick: Task<()>,
+    /// Playhead at the last redraw, so position changes alone redraw only 10 times a second.
+    shown_position: f64,
 }
 
 pub(super) struct TrimRange {
@@ -118,23 +158,26 @@ impl PixoraApp {
                     .collect(),
             },
         );
-        let tick = cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(16))
-                    .await;
-                if this.update(cx, |this, cx| this.poll_video(cx)).is_err() {
-                    break;
-                }
-            }
-        });
         self.video = Some(VideoState {
             path: path.to_path_buf(),
             player,
             frame: None,
             status: PlayerStatus::default(),
             view: None,
-            _tick: tick,
+            shown_position: 0.0,
+        });
+    }
+
+    /// Looks for a new video frame on every display refresh, just before the window draws.
+    fn arm_video_poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.video_poll || self.video.is_none() {
+            return;
+        }
+        self.video_poll = true;
+        cx.on_next_frame(window, |this, window, cx| {
+            this.video_poll = false;
+            this.poll_video(cx);
+            this.arm_video_poll(window, cx);
         });
     }
 
@@ -150,6 +193,7 @@ impl PixoraApp {
 
     fn drop_video(&mut self, wait: bool) {
         self.trim = None;
+        self.seek_burst = None;
         if let Some(state) = self.video.take() {
             if let Some(frame) = state.frame {
                 self.queue_drop_image(frame);
@@ -161,10 +205,18 @@ impl PixoraApp {
     }
 
     fn poll_video(&mut self, cx: &mut Context<Self>) {
+        let mut changed = false;
+        if self
+            .seek_burst
+            .as_ref()
+            .is_some_and(|burst| burst.at.elapsed() >= SEEK_BURST)
+        {
+            self.seek_burst = None;
+            changed = true;
+        }
         let Some(state) = self.video.as_mut() else {
             return;
         };
-        let mut changed = false;
         let mut dropped = None;
         if let Some(frame) = state.player.take_frame()
             && let Some(rgba) = RgbaImage::from_raw(frame.width, frame.height, frame.bgra)
@@ -176,8 +228,16 @@ impl PixoraApp {
         }
         let status = state.player.status();
         if status != state.status {
+            let still = PlayerStatus {
+                position: state.status.position,
+                ..status.clone()
+            };
+            changed |=
+                still != state.status || (status.position - state.shown_position).abs() >= 0.1;
             state.status = status.clone();
-            changed = true;
+        }
+        if changed {
+            state.shown_position = status.position;
         }
         let grab = state.player.take_grab();
         if let Some(old) = dropped {
@@ -232,6 +292,32 @@ impl PixoraApp {
                 .player
                 .seek(f64::from(fraction.clamp(0.0, 1.0)) * video.status.duration);
         }
+    }
+
+    /// Jumps 5 s; quick presses add up.
+    pub(super) fn seek_by(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Some(video) = &self.video else {
+            return;
+        };
+        let (position, duration) = (video.status.position, video.status.duration);
+        if duration <= 0.0 {
+            return;
+        }
+        self.chrome_activity(cx);
+        let Some(burst) = next_burst(
+            self.seek_burst.as_ref(),
+            forward,
+            position,
+            duration,
+            Instant::now(),
+        ) else {
+            return;
+        };
+        if let Some(video) = &self.video {
+            video.player.seek(burst.target);
+        }
+        self.seek_burst = Some(burst);
+        cx.notify();
     }
 
     pub(super) fn set_video_volume(&mut self, volume: f32, cx: &mut Context<Self>) {
@@ -481,11 +567,14 @@ impl PixoraApp {
         path: &Path,
         fit: Bounds<Pixels>,
         area: Size<Pixels>,
-        scale: f32,
+        sliding: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         self.ensure_video(path, cx);
-        let layer = div().absolute().left(px(0.0)).top(px(0.0)).size_full();
+        self.arm_video_poll(window, cx);
+        let scale = window.scale_factor();
+        let mut layer = div().absolute().left(px(0.0)).top(px(0.0)).size_full();
         let Some(video) = self.video.as_mut() else {
             return layer;
         };
@@ -503,7 +592,10 @@ impl PixoraApp {
             .viewer_dimensions
             .and_then(|native| visible_view(fit, area, scale, native));
         if let Some((bounds, view)) = visible {
-            if video.view != Some(view) {
+            // A sliding panel changes the size every frame; stretch the last picture until it
+            // settles instead of building new textures each time. A new crop still goes out.
+            let resize_only = video.view.is_some_and(|sent| sent.src == view.src);
+            if video.view != Some(view) && !(sliding && resize_only) {
                 video.player.set_view(view);
                 video.view = Some(view);
             }
@@ -513,7 +605,7 @@ impl PixoraApp {
                 _ => None,
             };
             if let Some((image, at)) = picture {
-                return layer.child(
+                layer = layer.child(
                     div()
                         .absolute()
                         .left(at.origin.x)
@@ -523,6 +615,32 @@ impl PixoraApp {
                         .child(img(image).size_full()),
                 );
             }
+        }
+        if let Some(burst) = &self.seek_burst {
+            let inset = area.width * 0.12;
+            let side = div()
+                .absolute()
+                .top(px(0.0))
+                .bottom(px(0.0))
+                .flex()
+                .items_center();
+            let (side, sign) = if burst.total > 0.0 {
+                (side.right(inset), "+")
+            } else {
+                (side.left(inset), "−")
+            };
+            layer = layer.child(
+                side.child(
+                    div()
+                        .px(px(14.0))
+                        .py(px(8.0))
+                        .rounded_full()
+                        .bg(rgba(0x000000b3))
+                        .text_color(rgb(0xffffff))
+                        .text_size(px(16.0))
+                        .child(format!("{sign}{:.0} s", burst.total.abs())),
+                ),
+            );
         }
         layer
     }
@@ -756,11 +874,15 @@ impl PixoraApp {
     }
 
     /// Transport, volume, loop and frame-grab buttons that take the place of the animation controls.
-    pub(super) fn video_controls(&self, strip: Div, cx: &mut Context<Self>) -> Div {
-        let playing = self
-            .video
+    /// The clip is running: not paused and not at its end.
+    pub(super) fn video_playing(&self) -> bool {
+        self.video
             .as_ref()
-            .is_some_and(|video| !video.status.paused && !video.status.ended);
+            .is_some_and(|video| !video.status.paused && !video.status.ended)
+    }
+
+    pub(super) fn video_controls(&self, strip: Div, cx: &mut Context<Self>) -> Div {
+        let playing = self.video_playing();
         let volume_at = (self.volume_slider.read(cx).value().start() / 100.0).clamp(0.0, 1.0);
         let mut strip = strip
             .child(
@@ -927,5 +1049,29 @@ mod tests {
     fn frame_names_carry_the_timestamp() {
         assert_eq!(frame_file_stem("clip", 83.45), "clip_frame_01-23-450");
         assert_eq!(frame_file_stem("clip", 3725.0), "clip_frame_62-05-000");
+    }
+
+    #[test]
+    fn arrow_presses_add_up() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let press = |last: Option<&SeekBurst>, forward, ms| {
+            next_burst(last, forward, 10.0, 60.0, at(ms)).unwrap()
+        };
+        let first = press(None, true, 0);
+        let second = press(Some(&first), true, 200);
+        let third = press(Some(&second), true, 400);
+        assert_eq!((third.target, third.total), (25.0, 15.0));
+        // Held key: a repeat this soon is ignored.
+        assert!(next_burst(Some(&third), true, 10.0, 60.0, at(450)).is_none());
+        let back = press(Some(&third), false, 450);
+        assert_eq!((back.target, back.total), (20.0, -5.0));
+        // A pause starts again from the playhead.
+        let later = press(Some(&third), true, 1400);
+        assert_eq!((later.target, later.total), (15.0, 5.0));
+        let low = next_burst(None, false, 2.0, 60.0, start).unwrap();
+        assert_eq!(low.target, 0.0);
+        let high = next_burst(None, true, 59.0, 60.0, start).unwrap();
+        assert_eq!(high.target, 59.9);
     }
 }

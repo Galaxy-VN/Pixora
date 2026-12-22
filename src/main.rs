@@ -40,6 +40,8 @@ gpui_kit::actions!(
     [
         Next,
         Prev,
+        NextFile,
+        PrevFile,
         Back,
         Edit,
         ToggleFullscreen,
@@ -160,6 +162,10 @@ fn main() {
         cx.bind_keys([
             KeyBinding::new("right", Next, Some("Viewer && !Input")),
             KeyBinding::new("left", Prev, Some("Viewer && !Input")),
+            KeyBinding::new("ctrl-right", NextFile, Some("Viewer && !Input")),
+            KeyBinding::new("ctrl-left", PrevFile, Some("Viewer && !Input")),
+            KeyBinding::new("pagedown", NextFile, Some("Viewer && !Input")),
+            KeyBinding::new("pageup", PrevFile, Some("Viewer && !Input")),
             KeyBinding::new("escape", Back, Some("Viewer && !Input")),
             KeyBinding::new("escape", Back, Some("Editor")),
             KeyBinding::new("e", Edit, Some("Viewer && !Input")),
@@ -213,6 +219,8 @@ fn main() {
                 cx,
             ))),
             window_background: WindowBackgroundAppearance::Blurred,
+            // An unfocused window would otherwise drop to 30 fps and stutter a playing video.
+            inactive_frame_interval: None,
             ..Default::default()
         };
         gpui_kit::open_window(options, cx, |window, cx| {

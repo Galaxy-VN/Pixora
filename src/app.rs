@@ -31,7 +31,7 @@ use crate::scan::{SortKey, is_image, is_video, recycle_file, scan_folder, sort_i
 use crate::settings::{self, Channel, Settings};
 use crate::thumbs::{Frames, decode_thumbnail, read_dimensions};
 use crate::update::{CheckOutcome, Status};
-use crate::video_viewer::{TrimRange, VideoState};
+use crate::video_viewer::{SeekBurst, TrimRange, VideoState};
 use crate::{MoveToRecycleBin, Refresh};
 use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 
@@ -334,6 +334,13 @@ pub struct PixoraApp {
     pub(super) video_volume: f64,
     pub(super) video_muted: bool,
     pub(super) video_loop: bool,
+    /// A frame callback that polls the player is pending.
+    pub(super) video_poll: bool,
+    pub(super) seek_burst: Option<SeekBurst>,
+    /// The picture was pressed since it was opened, so a double-click may zoom it.
+    pub(super) viewer_press: bool,
+    /// The pointer was hidden together with the video's controls.
+    pub(super) cursor_hidden: bool,
     /// Volume (0..=1) and mute of each audio track; kept across videos for the session.
     pub(super) track_mix: Vec<(f32, bool)>,
     pub(super) show_tracks: bool,
@@ -579,6 +586,10 @@ impl PixoraApp {
             video_volume: 1.0,
             video_muted: false,
             video_loop: false,
+            video_poll: false,
+            seek_burst: None,
+            viewer_press: false,
+            cursor_hidden: false,
             track_mix: Vec::new(),
             show_tracks: false,
             track_sliders: Vec::new(),
@@ -1705,6 +1716,7 @@ impl PixoraApp {
         cx: &mut Context<Self>,
     ) {
         self.current = index;
+        self.viewer_press = false;
         self.reset_view();
         self.refresh_viewer_dimensions();
         if let Some(path) = self.current_path() {
@@ -2289,6 +2301,8 @@ impl Render for PixoraApp {
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::on_next))
             .on_action(cx.listener(Self::on_prev))
+            .on_action(cx.listener(Self::on_next_file))
+            .on_action(cx.listener(Self::on_prev_file))
             .on_action(cx.listener(Self::on_back))
             .on_action(cx.listener(Self::on_edit))
             .on_action(cx.listener(Self::on_toggle_fullscreen))

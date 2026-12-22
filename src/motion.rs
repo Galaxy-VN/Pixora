@@ -63,6 +63,11 @@ impl Reveal {
         }
     }
 
+    /// Still sliding; false at once with reduced motion.
+    pub(crate) fn moving(&self, cx: &App) -> bool {
+        !cx.reduce_motion() && self.progress(Instant::now()) < 1.0
+    }
+
     /// This frame's value; requests another frame while sliding. Reduced motion jumps to the end.
     pub(crate) fn sample(&self, window: &mut Window, cx: &App) -> f32 {
         if cx.reduce_motion() {

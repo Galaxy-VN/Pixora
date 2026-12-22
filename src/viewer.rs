@@ -7,9 +7,9 @@ use super::marks::Flag;
 use super::scan::{is_editable, is_frame_source, is_video};
 use super::thumbs::decode_frames;
 use crate::{
-    Back, Edit, MoveToRecycleBin, Next, NextFrame, Pick, Prev, PrevFrame, Rate0, Rate1, Rate2,
-    Rate3, Rate4, Rate5, Refresh, Reject, ToggleFullscreen, ToggleInfo, TogglePlayback, Unflag,
-    ZoomFit, ZoomIn, ZoomOut,
+    Back, Edit, MoveToRecycleBin, Next, NextFile, NextFrame, Pick, Prev, PrevFile, PrevFrame,
+    Rate0, Rate1, Rate2, Rate3, Rate4, Rate5, Refresh, Reject, ToggleFullscreen, ToggleInfo,
+    TogglePlayback, Unflag, ZoomFit, ZoomIn, ZoomOut,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -22,6 +22,7 @@ use gpui_kit::{
     MouseButton, ParentElement, Pixels, Point, Size, Styled, StyledImage, Window, div, image_cache,
     img, point, px, relative, rgb, rgba, size,
 };
+use windows_sys::Win32::UI::WindowsAndMessaging::SetCursor;
 
 const ROW_HEIGHT: f32 = 44.0;
 const SEEK_ROW_HEIGHT: f32 = 36.0;
@@ -110,15 +111,17 @@ fn within_click_slop(from: Point<Pixels>, to: Point<Pixels>) -> bool {
 }
 
 impl PixoraApp {
+    fn viewing_video(&self) -> bool {
+        self.images
+            .get(self.current)
+            .is_some_and(|path| is_video(path))
+    }
+
     fn chrome_can_hide(&self) -> bool {
         matches!(self.screen, Screen::Viewer)
-            && !self.fullscreen
             && self.trim.is_none()
             && !self.chrome_hold
-            && self
-                .images
-                .get(self.current)
-                .is_some_and(|path| is_video(path))
+            && self.viewing_video()
     }
 
     /// Records activity in the video viewer: resets the idle countdown and reveals hidden chrome.
@@ -235,6 +238,14 @@ impl PixoraApp {
         let info_width = INFO_PANEL_WIDTH * info_open;
         let chrome_height = heights.total();
         self.arm_chrome_idle(cx);
+        // The pointer goes away with the controls; Windows restores it on the next mouse message.
+        if self.chrome_shown {
+            self.cursor_hidden = false;
+        } else if !self.cursor_hidden && self.chrome_can_hide() && window.is_window_hovered() {
+            // SAFETY: a null cursor handle only hides the pointer.
+            unsafe { SetCursor(std::ptr::null_mut()) };
+            self.cursor_hidden = true;
+        }
 
         if heights.top > 0.0 {
             let mut toolbar = div()
@@ -374,18 +385,28 @@ impl PixoraApp {
             self.zoom_input
                 .update(cx, |input, cx| input.set_value(label, window, cx));
         }
-        let fit = image_bounds(self.viewer_dimensions, area_size, self.zoom, &mut self.pan);
+        let enlarge = self.viewing_video();
+        let fit = image_bounds(
+            self.viewer_dimensions,
+            area_size,
+            self.zoom,
+            &mut self.pan,
+            enlarge,
+        );
         let mut area = div().flex_1().relative().overflow_hidden();
 
         if let Some(path) = path {
             if is_video(&path) {
-                area = area.child(self.render_video_surface(
-                    &path,
-                    fit,
-                    area_size,
-                    window.scale_factor(),
-                    cx,
-                ));
+                let sliding = [
+                    &self.chrome_reveal,
+                    &self.info_reveal,
+                    &self.tracks_reveal,
+                    &self.trim_reveal,
+                ]
+                .iter()
+                .any(|reveal| reveal.moving(cx));
+                area = area
+                    .child(self.render_video_surface(&path, fit, area_size, sliding, window, cx));
             } else {
                 self.release_video();
                 let picture = if is_frame_source(&path) {
@@ -485,12 +506,17 @@ impl PixoraApp {
                         let revealed = eligible && !this.chrome_shown;
                         this.chrome_activity(cx);
                         if event.click_count >= 2 {
+                            // The second press of the double-click that opened this file from the
+                            // gallery must leave it at Fit.
+                            if !this.viewer_press {
+                                return;
+                            }
                             this.chrome_click_at = None;
                             this.chrome_click_revealed = false;
                             this.zoom = match this.zoom {
                                 Some(_) => None,
                                 None if this.effective_zoom() < 1.0 => Some(1.0),
-                                None => Some(2.0),
+                                None => Some((2.0 * this.effective_zoom()).min(MAX_ZOOM)),
                             };
                             if this.zoom.is_none() {
                                 this.pan = point(px(0.0), px(0.0));
@@ -498,6 +524,7 @@ impl PixoraApp {
                             this.drag_from = None;
                             cx.notify();
                         } else {
+                            this.viewer_press = true;
                             if eligible {
                                 this.chrome_click_at = Some(event.position);
                                 this.chrome_click_revealed = revealed;
@@ -748,28 +775,32 @@ impl PixoraApp {
                                     },
                                 ),
                         ),
-                )
-                .child(
-                    Button::new("zoom-out")
-                        .icon(IconName::ZoomOut)
-                        .tooltip("Zoom out (-)")
-                        .ghost()
-                        .on_dark(cx)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.zoom_out(1.25, point(px(0.0), px(0.0)), cx)
-                        })),
-                )
-                .child(slider_track(&self.zoom_slider, thumb_at).w(px(80.0)))
-                .child(
-                    Button::new("zoom-in")
-                        .icon(IconName::ZoomIn)
-                        .tooltip("Zoom in (+)")
-                        .ghost()
-                        .on_dark(cx)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.zoom_in(1.25, point(px(0.0), px(0.0)), cx)
-                        })),
                 );
+            // Zoom buttons and slider would only distract from a playing clip.
+            if !(is_video_path && self.video_playing()) {
+                strip = strip
+                    .child(
+                        Button::new("zoom-out")
+                            .icon(IconName::ZoomOut)
+                            .tooltip("Zoom out (-)")
+                            .ghost()
+                            .on_dark(cx)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.zoom_out(1.25, point(px(0.0), px(0.0)), cx)
+                            })),
+                    )
+                    .child(slider_track(&self.zoom_slider, thumb_at).w(px(80.0)))
+                    .child(
+                        Button::new("zoom-in")
+                            .icon(IconName::ZoomIn)
+                            .tooltip("Zoom in (+)")
+                            .ghost()
+                            .on_dark(cx)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.zoom_in(1.25, point(px(0.0), px(0.0)), cx)
+                            })),
+                    );
+            }
             root = root.child(revealed_row(chrome_open, ROW_HEIGHT, false, strip));
         }
 
@@ -871,11 +902,43 @@ impl PixoraApp {
     }
 
     pub(super) fn on_next(&mut self, _: &Next, window: &mut Window, cx: &mut Context<Self>) {
-        self.navigate(true, window, cx);
+        self.arrow(true, window, cx);
     }
 
     pub(super) fn on_prev(&mut self, _: &Prev, window: &mut Window, cx: &mut Context<Self>) {
+        self.arrow(false, window, cx);
+    }
+
+    pub(super) fn on_next_file(
+        &mut self,
+        _: &NextFile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.navigate(true, window, cx);
+    }
+
+    pub(super) fn on_prev_file(
+        &mut self,
+        _: &PrevFile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.navigate(false, window, cx);
+    }
+
+    /// `←`/`→` seek a video that plays; on anything else they change the file.
+    fn arrow(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let seekable = self.viewing_video()
+            && self
+                .video
+                .as_ref()
+                .is_some_and(|video| video.status.error.is_none());
+        if seekable {
+            self.seek_by(forward, cx);
+        } else {
+            self.navigate(forward, window, cx);
+        }
     }
 
     pub(super) fn on_edit(&mut self, _: &Edit, _: &mut Window, cx: &mut Context<Self>) {
@@ -1107,8 +1170,13 @@ impl PixoraApp {
 
     /// Current scale, resolving "fit" against the last rendered viewer area.
     pub(super) fn effective_zoom(&self) -> f32 {
-        self.zoom
-            .unwrap_or_else(|| fit_scale(self.viewer_dimensions, self.viewer_area))
+        self.zoom.unwrap_or_else(|| {
+            fit_scale(
+                self.viewer_dimensions,
+                self.viewer_area,
+                self.viewing_video(),
+            )
+        })
     }
 
     /// Slider, preset and typed values: keeps the photo point at the view centre fixed. This is the
@@ -1131,7 +1199,11 @@ impl PixoraApp {
     }
 
     fn zoom_out(&mut self, factor: f32, anchor: Point<Pixels>, cx: &mut Context<Self>) {
-        let fit = fit_scale(self.viewer_dimensions, self.viewer_area);
+        let fit = fit_scale(
+            self.viewer_dimensions,
+            self.viewer_area,
+            self.viewing_video(),
+        );
         match zoom_out_step(self.effective_zoom(), fit, factor) {
             Some(next) if next > fit => self.zoom_to(next, anchor, cx),
             Some(_) => {
@@ -1326,12 +1398,13 @@ pub(super) const MAX_ZOOM: f32 = 8.0;
 /// Presets of the % dropdown, high to low.
 const ZOOM_PRESETS: [u32; 12] = [800, 700, 600, 500, 400, 300, 200, 100, 75, 50, 25, 10];
 
-/// Scale that fits the photo in `area` without upscaling (the existing fit rule).
-fn fit_scale(dimensions: Option<(u32, u32)>, area: Size<Pixels>) -> f32 {
+/// Scale that fits the media in `area`. Photos are never upscaled; `enlarge` (video) fills the
+/// area, up to MAX_ZOOM.
+fn fit_scale(dimensions: Option<(u32, u32)>, area: Size<Pixels>, enlarge: bool) -> f32 {
     match dimensions {
         Some((w, h)) if w > 0 && h > 0 => (f32::from(area.width) / w as f32)
             .min(f32::from(area.height) / h as f32)
-            .min(1.0),
+            .min(if enlarge { MAX_ZOOM } else { 1.0 }),
         _ => 1.0,
     }
 }
@@ -1364,11 +1437,12 @@ fn image_bounds(
     area: Size<Pixels>,
     zoom: Option<f32>,
     pan: &mut gpui_kit::Point<Pixels>,
+    enlarge: bool,
 ) -> Bounds<Pixels> {
     let area_width = f32::from(area.width);
     let area_height = f32::from(area.height);
     let (width, height) = if let Some((image_width, image_height)) = dimensions {
-        let scale = zoom.unwrap_or_else(|| fit_scale(dimensions, area));
+        let scale = zoom.unwrap_or_else(|| fit_scale(dimensions, area, enlarge));
         (image_width as f32 * scale, image_height as f32 * scale)
     } else {
         let scale = zoom.unwrap_or(1.0);
@@ -1390,6 +1464,15 @@ fn image_bounds(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fit_enlarges_only_when_asked() {
+        let area = size(px(1280.0), px(720.0));
+        assert_eq!(fit_scale(Some((640, 360)), area, false), 1.0);
+        assert_eq!(fit_scale(Some((640, 360)), area, true), 2.0);
+        let huge = size(px(4000.0), px(2000.0));
+        assert_eq!(fit_scale(Some((100, 50)), huge, true), MAX_ZOOM);
+    }
 
     #[test]
     fn chrome_heights_follow_openness() {
@@ -1461,6 +1544,7 @@ mod tests {
             size(px(1000.0), px(800.0)),
             None,
             &mut point(px(0.0), px(0.0)),
+            false,
         );
         assert_eq!(f32::from(bounds.size.width), 100.0);
         assert_eq!(f32::from(bounds.size.height), 50.0);
@@ -1477,6 +1561,7 @@ mod tests {
             size(px(1000.0), px(800.0)),
             Some(2.0),
             &mut pan,
+            false,
         );
         assert_eq!((f32::from(pan.x), f32::from(pan.y)), (500.0, -100.0));
         assert_eq!(f32::from(bounds.origin.x), 0.0);
@@ -1489,6 +1574,7 @@ mod tests {
             size(px(1000.0), px(800.0)),
             Some(1.2),
             &mut pan,
+            false,
         );
         assert_eq!(f32::from(pan.y), 0.0);
         assert_eq!(f32::from(bounds.origin.y), 100.0);
@@ -1501,6 +1587,7 @@ mod tests {
             size(px(1000.0), px(800.0)),
             None,
             &mut point(px(0.0), px(0.0)),
+            false,
         );
         assert_eq!(
             (f32::from(bounds.size.width), f32::from(bounds.size.height)),
@@ -1511,6 +1598,7 @@ mod tests {
             size(px(1000.0), px(800.0)),
             Some(1.0),
             &mut point(px(0.0), px(0.0)),
+            false,
         );
         assert_eq!(
             (f32::from(bounds.size.width), f32::from(bounds.size.height)),
@@ -1521,6 +1609,7 @@ mod tests {
             size(px(1000.0), px(800.0)),
             Some(0.1),
             &mut point(px(0.0), px(0.0)),
+            false,
         );
         assert_eq!(
             (f32::from(bounds.size.width), f32::from(bounds.size.height)),

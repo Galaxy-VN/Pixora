@@ -40,6 +40,7 @@ use windows::Win32::Media::MediaFoundation::{
     MFStartup, MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_RGB32,
     MFVideoFormat_VP80, MFVideoFormat_VP90, MFVideoNormalizedRect,
 };
+use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
@@ -806,12 +807,31 @@ fn capture(
     }
 }
 
+/// 1 ms timer resolution while a player runs, so the loop's short waits stay short.
+struct TimerPrecision;
+
+impl TimerPrecision {
+    fn new() -> TimerPrecision {
+        // SAFETY: no pointers; balanced by `Drop`.
+        unsafe { timeBeginPeriod(1) };
+        TimerPrecision
+    }
+}
+
+impl Drop for TimerPrecision {
+    fn drop(&mut self) {
+        // SAFETY: balances the call in `new`.
+        unsafe { timeEndPeriod(1) };
+    }
+}
+
 fn work(
     path: &Path,
     settings: &PlayerSettings,
     commands: &mpsc::Receiver<Command>,
     shared: &Arc<Shared>,
 ) -> Result<()> {
+    let _timer = TimerPrecision::new();
     let _mf = mf_init()?;
     let audio = open_reader(path, None)
         .map(|reader| streams(&reader, MFMediaType_Audio))
@@ -913,12 +933,20 @@ fn play(
     let mut view_dirty = false;
     let mut last_pts = -1i64;
     let mut target: Option<Target> = None;
+    let mut paused = true;
+    // The newest requested position, and when the oldest still-unapplied request arrived.
+    let mut seek: Option<(f64, Instant)> = None;
     loop {
-        match commands.recv_timeout(Duration::from_millis(5)) {
-            Ok(Command::Shutdown) | Err(RecvTimeoutError::Disconnected) => return Ok(()),
-            Err(RecvTimeoutError::Timeout) => {}
-            // SAFETY: calls on the live engines; failures (e.g. seeking before load) are harmless.
-            Ok(command) => unsafe {
+        let wait = Duration::from_millis(if paused { 5 } else { 2 });
+        let first = match commands.recv_timeout(wait) {
+            Ok(command) => Some(command),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => return Ok(()),
+        };
+        // Everything queued is handled before the next readback, so requests never pile up.
+        for command in first.into_iter().chain(commands.try_iter()) {
+            // SAFETY: calls on the live engines; failures (e.g. before load) are harmless.
+            unsafe {
                 match command {
                     Command::Play => {
                         pending_play = None;
@@ -932,10 +960,8 @@ fn play(
                         }
                     }
                     Command::Seek(seconds) => {
-                        let _ = engine.SetCurrentTime(seconds);
-                        for extra in tracks.playing() {
-                            let _ = extra.engine.SetCurrentTime(seconds);
-                        }
+                        let since = seek.map_or_else(Instant::now, |(_, since)| since);
+                        seek = Some((seconds, since));
                     }
                     Command::Step(forward) => {
                         let _ = engine.Pause();
@@ -985,9 +1011,24 @@ fn play(
                             Err(error) => *lock(&shared.grab) = Some(Err(error.to_string())),
                         }
                     }
-                    Command::Shutdown => {}
+                    Command::Shutdown => return Ok(()),
                 }
-            },
+            }
+        }
+
+        // A seek started while another is running stalls the picture, so wait for it (but not
+        // forever).
+        // SAFETY: calls on the live engines; a failed seek is harmless.
+        unsafe {
+            if let Some((seconds, since)) = seek
+                && (!engine.IsSeeking().as_bool() || since.elapsed() >= Duration::from_millis(500))
+            {
+                let _ = engine.SetCurrentTime(seconds);
+                for extra in tracks.playing() {
+                    let _ = extra.engine.SetCurrentTime(seconds);
+                }
+                seek = None;
+            }
         }
 
         let events = std::mem::take(&mut *lock(&shared.events));
@@ -1005,14 +1046,17 @@ fn play(
                         }
                         let _ = extended.ApplyStreamSelections();
                     }
+                    // Engine calls stay outside the lock, which the UI thread also takes.
+                    let has_video = engine.HasVideo().as_bool();
+                    let has_audio = engine.HasAudio().as_bool();
                     let mut status = lock(&shared.status);
-                    if !engine.HasVideo().as_bool() {
+                    if !has_video {
                         status.error = Some("No video track".into());
                     }
                     status.width = width;
                     status.height = height;
                     status.duration = if duration.is_finite() { duration } else { 0.0 };
-                    status.has_audio = engine.HasAudio().as_bool();
+                    status.has_audio = has_audio;
                     status.audio_tracks = if status.has_audio {
                         1 + tracks.extras.len()
                     } else {
@@ -1070,10 +1114,13 @@ fn play(
                 tracks.play(engine);
             }
 
+            let position = seek.map_or_else(|| engine.GetCurrentTime(), |(target, _)| target);
+            paused = engine.IsPaused().as_bool();
+            let ended = engine.IsEnded().as_bool();
             let mut status = lock(&shared.status);
-            status.position = engine.GetCurrentTime();
-            status.paused = engine.IsPaused().as_bool();
-            status.ended = engine.IsEnded().as_bool();
+            status.position = position;
+            status.paused = paused;
+            status.ended = ended;
             let ready = status.loaded && status.error.is_none();
             drop(status);
 
@@ -1098,19 +1145,26 @@ fn play(
             {
                 target = Some(Target::new(device, current.width, current.height)?);
             }
-            let Some(target) = target.as_ref() else {
+            let Some(surface) = target.as_ref() else {
                 continue;
             };
-            if let Ok(bgra) = capture(engine, context, target, current.src) {
-                *lock(&shared.frame) = Some(VideoFrame {
-                    width: current.width,
-                    height: current.height,
-                    bgra,
-                });
-                if fresh {
-                    last_pts = pts;
+            match capture(engine, context, surface, current.src) {
+                Ok(bgra) => {
+                    *lock(&shared.frame) = Some(VideoFrame {
+                        width: current.width,
+                        height: current.height,
+                        bgra,
+                    });
+                    if fresh {
+                        last_pts = pts;
+                    }
+                    view_dirty = false;
                 }
-                view_dirty = false;
+                Err(_) => {
+                    // Rebuild the textures and try again.
+                    target = None;
+                    view_dirty = true;
+                }
             }
         }
     }
