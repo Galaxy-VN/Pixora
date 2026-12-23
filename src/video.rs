@@ -21,7 +21,7 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
-use windows::Win32::Graphics::Dxgi::IDXGIAdapter;
+use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIDevice};
 use windows::Win32::Media::MediaFoundation::{
     CLSID_MFMediaEngineClassFactory, IMF2DBuffer, IMFAttributes, IMFMediaEngine,
     IMFMediaEngineClassFactory, IMFMediaEngineEx, IMFMediaEngineNotify, IMFMediaEngineNotify_Impl,
@@ -474,6 +474,54 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Notes playback trouble in `video.log` beside the settings, so a freeze on another machine can be
+/// explained afterwards. Never pass file names or paths.
+pub(crate) fn log_line(text: &str) {
+    // Tests must not write into the user's data folder.
+    #[cfg(test)]
+    eprintln!("video.log: {text}");
+    #[cfg(not(test))]
+    {
+        use std::io::Write;
+        let path = crate::marks::store_path().with_file_name("video.log");
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let full = std::fs::metadata(&path).is_ok_and(|file| file.len() > 256 * 1024);
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .append(!full)
+            .truncate(full)
+            .open(&path);
+        if let Ok(mut file) = file {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
+            // Logging must never affect playback.
+            let _ = writeln!(file, "{:.3} {text}", now.as_secs_f64());
+        }
+    }
+}
+
+fn adapter_name(device: &ID3D11Device) -> String {
+    // SAFETY: read-only queries on the live device and its adapter.
+    let desc = unsafe {
+        device
+            .cast::<IDXGIDevice>()
+            .and_then(|dxgi| dxgi.GetAdapter())
+            .and_then(|adapter| adapter.GetDesc())
+    };
+    desc.map_or_else(
+        |_| "unknown adapter".into(),
+        |desc| {
+            String::from_utf16_lossy(&desc.Description)
+                .trim_end_matches('\0')
+                .to_owned()
+        },
+    )
+}
+
 pub struct Player {
     commands: mpsc::Sender<Command>,
     shared: Arc<Shared>,
@@ -489,7 +537,9 @@ impl Player {
             .name("pixora-video".into())
             .spawn(move || {
                 if let Err(error) = work(&path, &settings, &receiver, &worker_shared) {
-                    lock(&worker_shared.status).error = Some(format!("{error:#}"));
+                    let error = format!("{error:#}");
+                    log_line(&format!("stopped: {error}"));
+                    lock(&worker_shared.status).error = Some(error);
                 }
             })
             .ok();
@@ -758,6 +808,75 @@ impl Target {
     }
 }
 
+/// Picks the frame size to render. When the wanted size keeps failing, tries others, because a
+/// slightly softer picture beats a frozen one.
+struct SizePicker {
+    wanted: (u32, u32),
+    sizes: Vec<(u32, u32)>,
+    step: usize,
+    tries: u32,
+    good: Option<(u32, u32)>,
+    failing_since: Option<Instant>,
+}
+
+impl SizePicker {
+    fn new() -> SizePicker {
+        SizePicker {
+            wanted: (0, 0),
+            sizes: Vec::new(),
+            step: 0,
+            tries: 0,
+            good: None,
+            failing_since: None,
+        }
+    }
+
+    fn request(&mut self, wanted: (u32, u32)) {
+        if wanted == self.wanted && !self.sizes.is_empty() {
+            return;
+        }
+        self.wanted = wanted;
+        self.step = 0;
+        self.tries = 0;
+        let down = |side: u32| (side & !1).max(2);
+        let (width, height) = wanted;
+        let candidates = [
+            Some((width.max(2), height.max(2))),
+            Some((down(width), down(height))),
+            self.good,
+            Some((down(width / 2), down(height / 2))),
+        ];
+        self.sizes.clear();
+        for size in candidates.into_iter().flatten() {
+            if !self.sizes.contains(&size) {
+                self.sizes.push(size);
+            }
+        }
+    }
+
+    /// Call `request` first.
+    fn size(&self) -> (u32, u32) {
+        self.sizes[self.step]
+    }
+
+    fn succeeded(&mut self) {
+        self.good = Some(self.size());
+        self.tries = 0;
+        self.failing_since = None;
+    }
+
+    /// Moves to the next size after three failures; true once nothing has worked for 5 s.
+    fn failed(&mut self, now: Instant) -> bool {
+        let since = *self.failing_since.get_or_insert(now);
+        self.tries += 1;
+        if self.tries >= 3 {
+            self.tries = 0;
+            self.step = (self.step + 1) % self.sizes.len();
+        }
+        now.duration_since(since) >= Duration::from_secs(5)
+    }
+}
+
 /// Renders `src` of the current video frame into `target` on the GPU and reads it back as BGRA.
 fn capture(
     engine: &IMFMediaEngine,
@@ -936,6 +1055,13 @@ fn play(
     let mut paused = true;
     // The newest requested position, and when the oldest still-unapplied request arrived.
     let mut seek: Option<(f64, Instant)> = None;
+    let mut picker = SizePicker::new();
+    let mut retry_at: Option<Instant> = None;
+    let mut seen = false;
+    // The decoder's last new frame, to note stalls in the log.
+    let mut decoded_pts = -1i64;
+    let mut decoded_at = Instant::now();
+    let mut stalled = false;
     loop {
         let wait = Duration::from_millis(if paused { 5 } else { 2 });
         let first = match commands.recv_timeout(wait) {
@@ -1010,6 +1136,8 @@ fn play(
                             Ok(bgra) => save_png(output, status.width, status.height, bgra, shared),
                             Err(error) => *lock(&shared.grab) = Some(Err(error.to_string())),
                         }
+                        // The full-size textures are gone; free their GPU memory now.
+                        context.Flush();
                     }
                     Command::Shutdown => return Ok(()),
                 }
@@ -1063,7 +1191,13 @@ fn play(
                         0
                     };
                     status.loaded = true;
+                    let audio_tracks = status.audio_tracks;
                     drop(status);
+                    log_line(&format!(
+                        "open: Pixora {}, {}, {width}x{height}, {audio_tracks} audio tracks",
+                        env!("CARGO_PKG_VERSION"),
+                        adapter_name(device),
+                    ));
                     if settings.autoplay {
                         if tracks.settled() {
                             tracks.play(engine);
@@ -1080,6 +1214,7 @@ fn play(
                     } else {
                         format!("Cannot play this video (error {code})")
                     };
+                    log_line(&format!("stopped: {message}"));
                     lock(&shared.status).error = Some(message);
                 }
             }
@@ -1131,39 +1266,88 @@ fn play(
             let Some(current) = view.filter(|_| ready) else {
                 continue;
             };
+            picker.request((current.width, current.height));
+            if retry_at.is_some_and(|at| Instant::now() < at) {
+                continue;
+            }
             // S_OK means a new frame is ready; S_FALSE leaves `pts` untouched.
             let mut pts = 0i64;
             let tick =
                 (Interface::vtable(engine).OnVideoStreamTick)(Interface::as_raw(engine), &mut pts);
+            seen |= tick.0 == 0;
+            if tick.0 == 0 && pts != decoded_pts {
+                decoded_pts = pts;
+                if stalled {
+                    let after = decoded_at.elapsed().as_millis();
+                    log_line(&format!("decoder resumed after {after} ms"));
+                }
+                stalled = false;
+                decoded_at = Instant::now();
+            } else if paused || ended || engine.IsSeeking().as_bool() {
+                stalled = false;
+                decoded_at = Instant::now();
+            } else if seen && !stalled && decoded_at.elapsed() >= Duration::from_millis(500) {
+                stalled = true;
+                log_line(&format!(
+                    "decoder gave no frame for 500 ms at {position:.1} s"
+                ));
+            }
             let fresh = tick.0 == 0 && pts != last_pts;
             if !(fresh || view_dirty) {
                 continue;
             }
-            if target
-                .as_ref()
-                .is_none_or(|t| (t.width, t.height) != (current.width, current.height))
-            {
-                target = Some(Target::new(device, current.width, current.height)?);
-            }
-            let Some(surface) = target.as_ref() else {
-                continue;
+            let (width, height) = picker.size();
+            let surface = match &target {
+                Some(surface) if (surface.width, surface.height) == (width, height) => Ok(surface),
+                _ => {
+                    target = None;
+                    // Direct3D frees textures lazily; without this, replaced ones pile up.
+                    context.Flush();
+                    Target::new(device, width, height).map(|new| &*target.insert(new))
+                }
             };
-            match capture(engine, context, surface, current.src) {
+            match surface.and_then(|surface| capture(engine, context, surface, current.src)) {
                 Ok(bgra) => {
                     *lock(&shared.frame) = Some(VideoFrame {
-                        width: current.width,
-                        height: current.height,
+                        width,
+                        height,
                         bgra,
                     });
+                    if let Some(since) = picker.failing_since {
+                        let after = since.elapsed().as_millis();
+                        log_line(&format!(
+                            "picture back at {width}x{height} after {after} ms"
+                        ));
+                    }
+                    picker.succeeded();
+                    retry_at = None;
                     if fresh {
                         last_pts = pts;
                     }
                     view_dirty = false;
                 }
-                Err(_) => {
-                    // Rebuild the textures and try again.
-                    target = None;
+                Err(error) => {
+                    // Keep the textures: rebuilding them on every retry can exhaust GPU memory.
                     view_dirty = true;
+                    let now = Instant::now();
+                    retry_at = Some(now + Duration::from_millis(15));
+                    // Failures before the first frame or during a seek are normal.
+                    if seen && !engine.IsSeeking().as_bool() {
+                        if picker.failing_since.is_none() {
+                            log_line(&format!(
+                                "capture failed at {width}x{height}, src {:?}: {error:#}",
+                                current.src
+                            ));
+                        }
+                        let give_up = picker.failed(now);
+                        let next = picker.size();
+                        if next != (width, height) {
+                            log_line(&format!("trying {}x{}", next.0, next.1));
+                        }
+                        if give_up {
+                            return Err(error.context("Cannot show the picture"));
+                        }
+                    }
                 }
             }
         }
@@ -1242,6 +1426,45 @@ mod tests {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures")
             .join(name)
+    }
+
+    #[test]
+    fn picker_falls_back_and_recovers() {
+        let mut picker = SizePicker::new();
+        picker.request((1573, 885));
+        picker.succeeded();
+        picker.request((1794, 1009));
+        assert_eq!(
+            picker.sizes,
+            [(1794, 1009), (1794, 1008), (1573, 885), (896, 504)]
+        );
+        let now = Instant::now();
+        for expected in [(1794, 1008), (1573, 885)] {
+            for _ in 0..3 {
+                picker.failed(now);
+            }
+            assert_eq!(picker.size(), expected);
+        }
+        picker.succeeded();
+        picker.request((1794, 1009));
+        assert_eq!(picker.size(), (1573, 885));
+        picker.request((1573, 885));
+        assert_eq!(picker.size(), (1573, 885));
+    }
+
+    #[test]
+    fn picker_gives_up_after_five_seconds() {
+        let mut picker = SizePicker::new();
+        picker.request((640, 360));
+        let start = Instant::now();
+        let at = |millis| start + Duration::from_millis(millis);
+        assert!(!picker.failed(at(0)));
+        assert!(!picker.failed(at(4900)));
+        assert!(picker.failed(at(5000)));
+        picker.succeeded();
+        assert!(!picker.failed(at(6000)));
+        assert!(!picker.failed(at(10_900)));
+        assert!(picker.failed(at(11_000)));
     }
 
     #[test]

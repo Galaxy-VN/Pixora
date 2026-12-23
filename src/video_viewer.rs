@@ -75,6 +75,8 @@ pub(super) struct VideoState {
     view: Option<VideoView>,
     /// Playhead at the last redraw, so position changes alone redraw only 10 times a second.
     shown_position: f64,
+    /// When the window last looked for a frame, to note redraw stalls in the video log.
+    last_poll: Instant,
 }
 
 pub(super) struct TrimRange {
@@ -103,12 +105,14 @@ pub(super) fn visible_view(
     if visible_width < 1.0 || visible_height < 1.0 || width <= 0.0 || height <= 0.0 {
         return None;
     }
+    // Rounding can put an edge a hair outside the video, which Media Foundation rejects.
     let src = [
         (visible_left - left) / width,
         (visible_top - top) / height,
         (visible_right - left) / width,
         (visible_bottom - top) / height,
-    ];
+    ]
+    .map(|edge| edge.clamp(0.0, 1.0));
     let pixels = |visible: f32, from: f32, to: f32, native: u32| {
         (visible * scale)
             .round()
@@ -165,6 +169,7 @@ impl PixoraApp {
             status: PlayerStatus::default(),
             view: None,
             shown_position: 0.0,
+            last_poll: Instant::now(),
         });
     }
 
@@ -217,6 +222,13 @@ impl PixoraApp {
         let Some(state) = self.video.as_mut() else {
             return;
         };
+        let idle = state.last_poll.elapsed();
+        state.last_poll = Instant::now();
+        let playing = state.status.loaded && !state.status.paused && !state.status.ended;
+        if playing && idle >= Duration::from_millis(500) {
+            let idle = idle.as_millis();
+            crate::video::log_line(&format!("window was not redrawn for {idle} ms"));
+        }
         let mut dropped = None;
         if let Some(frame) = state.player.take_frame()
             && let Some(rgba) = RgbaImage::from_raw(frame.width, frame.height, frame.bgra)
@@ -1032,6 +1044,20 @@ mod tests {
         }
         assert_eq!((view.width, view.height), (640, 347));
         assert_eq!(visible, bounds(0.0, 0.0, 600.0, 325.0));
+    }
+
+    #[test]
+    fn crop_never_leaves_the_video() {
+        // A real letterbox whose right edge rounds past the picture: (left + width - left) / width
+        // is 1.0000001, which Media Foundation rejects, freezing the picture.
+        let (_, view) = visible_view(
+            bounds(207.22223, 0.0, 1379.5555, 776.0),
+            size(px(1794.0), px(776.0)),
+            1.0,
+            (1920, 1080),
+        )
+        .unwrap();
+        assert_eq!(view.src, [0.0, 0.0, 1.0, 1.0]);
     }
 
     #[test]
