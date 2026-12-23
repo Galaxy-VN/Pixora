@@ -28,6 +28,8 @@ pub struct Settings {
     pub folder_visits: BTreeMap<PathBuf, u32>,
     pub sidebar: bool,
     pub sidebar_width: f32,
+    /// Master volume of videos, 0..=1.
+    pub video_volume: f64,
 }
 
 impl Default for Settings {
@@ -46,6 +48,7 @@ impl Default for Settings {
             folder_visits: BTreeMap::new(),
             sidebar: true,
             sidebar_width: 240.0,
+            video_volume: 1.0,
         }
     }
 }
@@ -83,10 +86,13 @@ pub fn path() -> PathBuf {
 }
 
 pub fn load() -> Settings {
-    fs::read_to_string(path())
+    let mut settings: Settings = fs::read_to_string(path())
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    // The player cannot start with a volume out of range, as a hand-edited file may hold.
+    settings.video_volume = settings.video_volume.clamp(0.0, 1.0);
+    settings
 }
 
 impl Settings {
@@ -113,11 +119,13 @@ mod tests {
 
     #[test]
     fn stored_values_are_read() {
-        let parsed: Settings =
-            serde_json::from_str(r#"{"auto-update":false,"update-channel":"pre-release"}"#)
-                .expect("parse stored values");
+        let parsed: Settings = serde_json::from_str(
+            r#"{"auto-update":false,"update-channel":"pre-release","video-volume":0.35}"#,
+        )
+        .expect("parse stored values");
         assert!(!parsed.auto_update);
         assert_eq!(parsed.update_channel, Channel::PreRelease);
+        assert_eq!(parsed.video_volume, 0.35);
     }
 
     #[test]

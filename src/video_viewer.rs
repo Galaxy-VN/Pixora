@@ -23,7 +23,7 @@ use crate::app::{
 use crate::scan::unique_path;
 use crate::video::{Player, PlayerSettings, PlayerStatus, VideoView, format_time};
 use crate::viewer::{range_track, slider_track};
-use crate::{SetTrimEnd, SetTrimStart, ToggleMute};
+use crate::{SetTrimEnd, SetTrimStart, ToggleMute, VolumeDown, VolumeUp};
 
 /// Shortest clip the trim UI and the encoder accept, in seconds.
 const MIN_CLIP: f64 = 0.1;
@@ -33,6 +33,28 @@ const SEEK_STEP: f64 = 5.0;
 const SEEK_BURST: Duration = Duration::from_millis(800);
 /// Fastest accepted repeat, so holding the key does not race to the end.
 const SEEK_REPEAT: Duration = Duration::from_millis(100);
+/// Percent one `↑` / `↓` press changes the volume by.
+const VOLUME_STEP: f64 = 5.0;
+/// The volume is saved once it has stopped changing for this long.
+const VOLUME_SAVE_DELAY: Duration = Duration::from_millis(300);
+
+/// The volume (0..=1) after one arrow press, kept on whole percents.
+fn step_volume(volume: f64, up: bool) -> f64 {
+    let step = if up { VOLUME_STEP } else { -VOLUME_STEP };
+    ((volume * 100.0).round() + step).clamp(0.0, 100.0) / 100.0
+}
+
+/// The label shown over the picture while keys change the position or the volume.
+fn pill(text: String) -> Div {
+    div()
+        .px(px(14.0))
+        .py(px(8.0))
+        .rounded_full()
+        .bg(rgba(0x000000b3))
+        .text_color(rgb(0xffffff))
+        .text_size(px(16.0))
+        .child(text)
+}
 
 /// Arrow presses that are adding up into one jump.
 pub(super) struct SeekBurst {
@@ -154,7 +176,7 @@ impl PixoraApp {
             path.to_path_buf(),
             PlayerSettings {
                 autoplay: !cx.reduce_motion(),
-                volume: self.video_volume,
+                volume: self.settings.video_volume,
                 muted: self.video_muted,
                 looping: self.video_loop,
                 track_gains: (0..self.track_mix.len())
@@ -199,6 +221,7 @@ impl PixoraApp {
     fn drop_video(&mut self, wait: bool) {
         self.trim = None;
         self.seek_burst = None;
+        self.volume_shown = None;
         if let Some(state) = self.video.take() {
             if let Some(frame) = state.frame {
                 self.queue_drop_image(frame);
@@ -217,6 +240,13 @@ impl PixoraApp {
             .is_some_and(|burst| burst.at.elapsed() >= SEEK_BURST)
         {
             self.seek_burst = None;
+            changed = true;
+        }
+        if self
+            .volume_shown
+            .is_some_and(|at| at.elapsed() >= SEEK_BURST)
+        {
+            self.volume_shown = None;
             changed = true;
         }
         let Some(state) = self.video.as_mut() else {
@@ -334,11 +364,49 @@ impl PixoraApp {
 
     pub(super) fn set_video_volume(&mut self, volume: f32, cx: &mut Context<Self>) {
         self.chrome_activity(cx);
-        self.video_volume = f64::from(volume.clamp(0.0, 1.0));
+        // Whole percents, so the settings file holds 0.35 rather than the f32's 0.3499999940.
+        let volume = (f64::from(volume.clamp(0.0, 1.0)) * 100.0).round() / 100.0;
         if let Some(video) = &self.video {
-            video.player.set_volume(self.video_volume);
+            video.player.set_volume(volume);
+        }
+        if volume != self.settings.video_volume {
+            self.settings.video_volume = volume;
+            // Replacing the task cancels the earlier one, so a drag writes the file once.
+            self.volume_save = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(VOLUME_SAVE_DELAY).await;
+                this.update(cx, |this, _| this.flush_volume()).ok();
+            }));
         }
         cx.notify();
+    }
+
+    /// Writes a volume change that is still waiting to be saved.
+    pub(super) fn flush_volume(&mut self) {
+        if self.volume_save.take().is_some() {
+            self.save_settings();
+        }
+    }
+
+    pub(super) fn on_volume_up(&mut self, _: &VolumeUp, _: &mut Window, cx: &mut Context<Self>) {
+        self.nudge_volume(true, cx);
+    }
+
+    pub(super) fn on_volume_down(
+        &mut self,
+        _: &VolumeDown,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.nudge_volume(false, cx);
+    }
+
+    fn nudge_volume(&mut self, up: bool, cx: &mut Context<Self>) {
+        if !self.video_ready() {
+            return;
+        }
+        let volume = step_volume(self.settings.video_volume, up);
+        self.set_video_volume(volume as f32, cx);
+        self.volume_shown = Some(Instant::now());
     }
 
     fn track_gain(&self, track: usize) -> f64 {
@@ -369,14 +437,29 @@ impl PixoraApp {
     }
 
     pub(super) fn toggle_video_playback(&mut self, cx: &mut Context<Self>) {
+        let play = self
+            .video
+            .as_ref()
+            .is_some_and(|video| video.status.paused || video.status.ended);
+        self.set_video_playing(play, cx);
+    }
+
+    pub(super) fn set_video_playing(&mut self, playing: bool, cx: &mut Context<Self>) {
         if let Some(video) = &self.video {
-            if video.status.paused || video.status.ended {
+            if playing {
                 video.player.play();
             } else {
                 video.player.pause();
             }
         }
         cx.notify();
+    }
+
+    /// A video is open and its picture can be played.
+    pub(super) fn video_ready(&self) -> bool {
+        self.video
+            .as_ref()
+            .is_some_and(|video| video.status.loaded && video.status.error.is_none())
     }
 
     pub(super) fn step_video(&mut self, forward: bool, cx: &mut Context<Self>) {
@@ -641,17 +724,20 @@ impl PixoraApp {
             } else {
                 (side.left(inset), "−")
             };
+            layer = layer.child(side.child(pill(format!("{sign}{:.0} s", burst.total.abs()))));
+        }
+        if self.volume_shown.is_some() {
+            let percent = self.settings.video_volume * 100.0;
+            let muted = if self.video_muted { " (muted)" } else { "" };
             layer = layer.child(
-                side.child(
-                    div()
-                        .px(px(14.0))
-                        .py(px(8.0))
-                        .rounded_full()
-                        .bg(rgba(0x000000b3))
-                        .text_color(rgb(0xffffff))
-                        .text_size(px(16.0))
-                        .child(format!("{sign}{:.0} s", burst.total.abs())),
-                ),
+                div()
+                    .absolute()
+                    .left(px(0.0))
+                    .right(px(0.0))
+                    .top(area.height * 0.08)
+                    .flex()
+                    .justify_center()
+                    .child(pill(format!("Volume {percent:.0}%{muted}"))),
             );
         }
         layer
@@ -673,7 +759,7 @@ impl PixoraApp {
                     .update(cx, |slider, cx| slider.set_value(target, window, cx));
             }
         }
-        let volume = self.video_volume as f32 * 100.0;
+        let volume = self.settings.video_volume as f32 * 100.0;
         if (self.volume_slider.read(cx).value().start() - volume).abs() > 0.5 {
             self.volume_slider
                 .update(cx, |slider, cx| slider.set_value(volume, window, cx));
@@ -1069,6 +1155,15 @@ mod tests {
             (1920, 1080),
         );
         assert!(view.is_none());
+    }
+
+    #[test]
+    fn volume_steps_stay_in_range() {
+        assert_eq!(step_volume(0.5, true), 0.55);
+        assert_eq!(step_volume(0.98, true), 1.0);
+        assert_eq!(step_volume(0.03, false), 0.0);
+        let full = (0..20).fold(0.0, |volume, _| step_volume(volume, true));
+        assert_eq!(full, 1.0);
     }
 
     #[test]

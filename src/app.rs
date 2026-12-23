@@ -305,6 +305,10 @@ pub struct PixoraApp {
     pub(super) chrome_click_hide: Option<Task<()>>,
     pub(super) chrome_click_at: Option<Point<Pixels>>,
     pub(super) chrome_click_revealed: bool,
+    /// The current press landed on the video picture, so releasing it plays or pauses.
+    pub(super) clip_click: bool,
+    /// Whether the clip played before the last click on it, so a double-click can restore that.
+    pub(super) clip_was_playing: Option<bool>,
     pub(super) facets: Option<Facets>,
     pub(super) subdirs: Vec<PathBuf>,
     pub(super) images: Vec<PathBuf>,
@@ -331,7 +335,10 @@ pub struct PixoraApp {
     pub(super) zoom_input: Entity<InputState>,
     _zoom_input_subscription: Subscription,
     pub(super) video: Option<VideoState>,
-    pub(super) video_volume: f64,
+    /// Waits for the volume to settle before writing it to the settings file.
+    pub(super) volume_save: Option<Task<()>>,
+    /// When the arrow keys last changed the volume, which shows its value for a moment.
+    pub(super) volume_shown: Option<std::time::Instant>,
     pub(super) video_muted: bool,
     pub(super) video_loop: bool,
     /// A frame callback that polls the player is pending.
@@ -527,6 +534,8 @@ impl PixoraApp {
             chrome_click_hide: None,
             chrome_click_at: None,
             chrome_click_revealed: false,
+            clip_click: false,
+            clip_was_playing: None,
             facets: None,
             subdirs: Vec::new(),
             images: Vec::new(),
@@ -583,7 +592,8 @@ impl PixoraApp {
             zoom_input,
             _zoom_input_subscription: zoom_input_subscription,
             video: None,
-            video_volume: 1.0,
+            volume_save: None,
+            volume_shown: None,
             video_muted: false,
             video_loop: false,
             video_poll: false,
@@ -632,6 +642,7 @@ impl PixoraApp {
         app.start_update_check(UpdateTrigger::Startup, cx);
         let view = cx.entity().downgrade();
         window.on_window_should_close(cx, move |_, cx| {
+            view.update(cx, |app, _| app.flush_volume()).ok();
             if view.upgrade().is_some_and(|v| {
                 let v = v.read(cx);
                 matches!(v.update, Some(UpdateState::NeedsAdmin(_))) && v.install_task.is_none()
@@ -2323,6 +2334,8 @@ impl Render for PixoraApp {
             .on_action(cx.listener(Self::on_next_frame))
             .on_action(cx.listener(Self::on_prev_frame))
             .on_action(cx.listener(Self::on_toggle_mute))
+            .on_action(cx.listener(Self::on_volume_up))
+            .on_action(cx.listener(Self::on_volume_down))
             .on_action(cx.listener(Self::on_set_trim_start))
             .on_action(cx.listener(Self::on_set_trim_end))
             .on_action(cx.listener(Self::on_refresh))

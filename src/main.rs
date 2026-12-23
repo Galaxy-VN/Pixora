@@ -66,6 +66,8 @@ gpui_kit::actions!(
         SelectAll,
         ClearSelection,
         ToggleMute,
+        VolumeUp,
+        VolumeDown,
         SetTrimStart,
         SetTrimEnd,
     ]
@@ -203,6 +205,8 @@ fn main() {
             KeyBinding::new(".", NextFrame, Some("Viewer && !Input")),
             KeyBinding::new(",", PrevFrame, Some("Viewer && !Input")),
             KeyBinding::new("m", ToggleMute, Some("Viewer && !Input")),
+            KeyBinding::new("up", VolumeUp, Some("Viewer && !Input")),
+            KeyBinding::new("down", VolumeDown, Some("Viewer && !Input")),
             KeyBinding::new("[", SetTrimStart, Some("Viewer && !Input")),
             KeyBinding::new("]", SetTrimEnd, Some("Viewer && !Input")),
         ]);

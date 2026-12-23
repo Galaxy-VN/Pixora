@@ -976,7 +976,11 @@ mod tests {
     #[test]
     fn failed_check_does_not_write_throttle_stamp() {
         let temp = TempDir::new("check-fail");
-        let settings = Settings::default();
+        // Not the default, which follows the build's own version.
+        let settings = Settings {
+            update_channel: Channel::Stable,
+            ..Settings::default()
+        };
         let current = version("0.9.0");
         let result = check_in(&temp.0, &settings, &current, true, |_| {
             Err(anyhow!("offline"))
@@ -997,7 +1001,10 @@ mod tests {
     #[test]
     fn successful_check_stamps_and_throttles() {
         let temp = TempDir::new("check-throttle");
-        let settings = Settings::default();
+        let settings = Settings {
+            update_channel: Channel::Stable,
+            ..Settings::default()
+        };
         let current = version("0.9.0");
         let up_to_date = manifest("0.9.0");
         let outcome = check_in(&temp.0, &settings, &current, true, |url| {

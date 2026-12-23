@@ -146,6 +146,8 @@ impl PixoraApp {
         self.chrome_click_hide = None;
         self.chrome_click_at = None;
         self.chrome_click_revealed = false;
+        self.clip_click = false;
+        self.clip_was_playing = None;
     }
 
     /// One detached watcher hides chrome after CHROME_IDLE without activity.
@@ -462,6 +464,12 @@ impl PixoraApp {
                 position.y - px(area_top + half_height),
             )
         };
+        // The picture in window coordinates: a click on it plays or pauses, one beside it works
+        // the controls.
+        let clip = Bounds {
+            origin: point(fit.origin.x, fit.origin.y + px(area_top)),
+            size: fit.size,
+        };
         area = area.child(
             div()
                 .absolute()
@@ -499,7 +507,7 @@ impl PixoraApp {
                 )
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|this, event: &gpui_kit::MouseDownEvent, window, cx| {
+                    cx.listener(move |this, event: &gpui_kit::MouseDownEvent, window, cx| {
                         // Leaves the % box (its Blur applies or reverts the typed text).
                         window.focus(&this.focus, cx);
                         let eligible = this.chrome_can_hide();
@@ -513,6 +521,10 @@ impl PixoraApp {
                             }
                             this.chrome_click_at = None;
                             this.chrome_click_revealed = false;
+                            this.clip_click = false;
+                            if let Some(was) = this.clip_was_playing.take() {
+                                this.set_video_playing(was, cx);
+                            }
                             this.zoom = match this.zoom {
                                 Some(_) => None,
                                 None if this.effective_zoom() < 1.0 => Some(1.0),
@@ -525,7 +537,9 @@ impl PixoraApp {
                             cx.notify();
                         } else {
                             this.viewer_press = true;
-                            if eligible {
+                            this.clip_was_playing = None;
+                            this.clip_click = this.video_ready() && clip.contains(&event.position);
+                            if eligible || this.clip_click {
                                 this.chrome_click_at = Some(event.position);
                                 this.chrome_click_revealed = revealed;
                             }
@@ -544,6 +558,7 @@ impl PixoraApp {
                         {
                             this.chrome_click_at = None;
                             this.chrome_click_revealed = false;
+                            this.clip_click = false;
                         }
                         if event.pressed_button == Some(MouseButton::Left)
                             && let Some(from) = this.drag_from
@@ -561,7 +576,11 @@ impl PixoraApp {
                         this.drag_from = None;
                         if let Some(start) = this.chrome_click_at.take() {
                             let revealed = std::mem::take(&mut this.chrome_click_revealed);
-                            if !revealed
+                            let on_clip = std::mem::take(&mut this.clip_click);
+                            if on_clip && within_click_slop(start, event.position) {
+                                this.clip_was_playing = Some(this.video_playing());
+                                this.toggle_video_playback(cx);
+                            } else if !revealed
                                 && within_click_slop(start, event.position)
                                 && this.chrome_shown
                                 && this.chrome_can_hide()
