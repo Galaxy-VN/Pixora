@@ -138,6 +138,14 @@ impl PixoraApp {
         }
     }
 
+    /// A shortcut key while the controls are hidden shows only its on-screen indicator, so the
+    /// viewer stays in focus; with the controls visible it resets the idle countdown as before.
+    pub(super) fn key_activity(&mut self, cx: &mut Context<Self>) {
+        if self.chrome_shown {
+            self.chrome_activity(cx);
+        }
+    }
+
     /// Viewer entry/navigation/fullscreen toggle/leaving trim: show chrome with a fresh countdown.
     pub(super) fn reset_chrome(&mut self) {
         self.chrome_shown = true;

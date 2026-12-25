@@ -345,7 +345,7 @@ impl PixoraApp {
         if duration <= 0.0 {
             return;
         }
-        self.chrome_activity(cx);
+        self.key_activity(cx);
         let Some(burst) = next_burst(
             self.seek_burst.as_ref(),
             forward,
@@ -363,7 +363,7 @@ impl PixoraApp {
     }
 
     pub(super) fn set_video_volume(&mut self, volume: f32, cx: &mut Context<Self>) {
-        self.chrome_activity(cx);
+        self.key_activity(cx);
         // Whole percents, so the settings file holds 0.35 rather than the f32's 0.3499999940.
         let volume = (f64::from(volume.clamp(0.0, 1.0)) * 100.0).round() / 100.0;
         if let Some(video) = &self.video {
